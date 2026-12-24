@@ -1131,7 +1131,15 @@ _kbifInitRegistryOverrides
     NvU32 data32;
 
     // P2P Override
-    pKernelBif->p2pOverride = BIF_P2P_NOT_OVERRIDEN;
+    //
+    // Mixed-generation experiment: force-enable P2P reads/writes so the
+    // platform chipset whitelist cannot veto the mailbox transport; leave
+    // atomics at default. pcieP2PType stays DEFAULT so the mailbox
+    // protocol (which scales beyond two GPUs) is selected, not BAR1.
+    pKernelBif->p2pOverride =
+        DRF_DEF(_REG_STR, _CL_FORCE_P2P, _READ, _ENABLE) |
+        DRF_DEF(_REG_STR, _CL_FORCE_P2P, _WRITE, _ENABLE) |
+        DRF_DEF(_REG_STR, _CL_FORCE_P2P, _ATOMICS, _DEFAULT);
     if (osReadRegistryDword(pGpu, NV_REG_STR_CL_FORCE_P2P, &data32) == NV_OK)
     {
         pKernelBif->p2pOverride = data32;

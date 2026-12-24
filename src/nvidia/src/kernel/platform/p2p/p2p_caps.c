@@ -50,12 +50,14 @@ ct_assert(NV2080_GET_P2P_CAPS_UUID_LEN == NV_GPU_UUID_LEN);
 static NvBool
 areGpusP2PCompatible(OBJGPU *pGpu0, OBJGPU *pGpu1)
 {
-    // Mark GPUs of different arch or impl incapable of P2P over pcie
-    if ((gpuGetChipArch(pGpu0) != gpuGetChipArch(pGpu1)) ||
-        (gpuGetChipImpl(pGpu0) != gpuGetChipImpl(pGpu1)))
-    {
-        return NV_FALSE;
-    }
+    //
+    // Mixed-generation experiment: the PCIe mailbox protocol (fixed per-peer
+    // mailboxes, PCIE_P2P_WRITE_MAILBOX_SIZE since Fermi+) and the
+    // per-GPU peer setup are architecture-agnostic in this codebase; each
+    // GPU programs its own hardware through its own HAL. Allow differing
+    // chip arch/impl here. See areGpusP2PCompatible() callers for the
+    // topology checks that still apply.
+    //
 
     // Mark GPUs of different notebook implementation incapable of P2P over pcie
     if (IsMobile(pGpu0) != IsMobile(pGpu1))

@@ -301,6 +301,11 @@ kbusSetupPeerBarAccess_IMPL
     MEMORY_DESCRIPTOR *pMemDesc = *ppMemDesc;
     IOVAMAPPING       *pIovaMapping;
 
+    NV_PRINTF(LEVEL_ERROR,
+              "P2PDBG baraccess base=0x%llx size=0x%llx local=%x remote_fb=0x%llx\n",
+              base, size, gpuGetInstance(pLocalGpu),
+              gpumgrGetGpuPhysFbAddr(pRemoteGpu));
+
     NV_ASSERT_OR_RETURN(((base & RM_PAGE_MASK) == 0), ~0ULL);
 
     if (pMemDesc == NULL)

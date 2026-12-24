@@ -72,6 +72,16 @@ kbusSetupMailboxes_GM200
     NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE_PARAMS params1 = {0};
     NV_STATUS status;
 
+    NV_PRINTF(LEVEL_ERROR,
+              "P2PDBG pair g0=%x g1=%x fb0=0x%llx fb1=0x%llx bar0_0=0x%llx bar0_1=0x%llx wmb0=0x%llx wmb1=0x%llx type0=%u type1=%u\n",
+              gpuGetInstance(pGpu0), gpuGetInstance(pGpu1),
+              gpumgrGetGpuPhysFbAddr(pGpu0), gpumgrGetGpuPhysFbAddr(pGpu1),
+              pGpu0->busInfo.gpuPhysAddr, pGpu1->busInfo.gpuPhysAddr,
+              pKernelBus0->p2pPcie.writeMailboxBar1Addr,
+              pKernelBus1->p2pPcie.writeMailboxBar1Addr,
+              GPU_GET_KERNEL_BIF(pGpu0)->pcieP2PType,
+              GPU_GET_KERNEL_BIF(pGpu1)->pcieP2PType);
+
     NV_ASSERT_OR_RETURN_VOID(local2Remote < P2P_MAX_NUM_PEERS);
     NV_ASSERT_OR_RETURN_VOID(remote2Local < P2P_MAX_NUM_PEERS);
 
