@@ -503,6 +503,29 @@ kbusIsStaticBar1Supported_TU102
                 }
                 else
                 {
+                    //
+                    // MIXED-GEN WINDOW WORKAROUND (local patch, 2026-12-25):
+                    // On this box the host bridge aperture cannot give all
+                    // three GPUs a BAR1 >= full client FB. If BAR1 cannot
+                    // cover the whole FB but still covers at least half of
+                    // it plus every non-FB reserve, enable a CLAMPED static
+                    // window (see kbusEnableStaticBar1Mapping_TU102 clamp).
+                    // Peer P2P accesses to FB offsets beyond the window are
+                    // undefined behavior - fine for sub-window buffers
+                    // (P2P copies/NCCL), NOT fine for full-FB peer work.
+                    //
+                    NvU64 clampedFbPart =
+                        RM_ALIGN_DOWN(fbSizeAligned / 2, RM_PAGE_SIZE_2M);
+
+                    if (bar1VASizeAligned >=
+                        (clampedFbPart + (requiredAutoBar1Size - fbSizeAligned)))
+                    {
+                        NV_PRINTF(LEVEL_WARNING,
+                                  "Static BAR1: HALF-WINDOW mode, FB 0x%llx > BAR1 VA 0x%llx (clamped mapping)\n",
+                                  fbSizeAligned, bar1VASizeAligned);
+                        return NV_OK;
+                    }
+
                     return NV_ERR_NOT_SUPPORTED;
                 }
             }
@@ -550,6 +573,41 @@ kbusEnableStaticBar1Mapping_TU102
     //
     bar1MapSize = RM_ALIGN_DOWN(memmgrGetClientFbAddrSpaceSize(pGpu, pMemoryManager),
                                 RM_PAGE_SIZE_2M);
+
+    //
+    // MIXED-GEN WINDOW WORKAROUND (local patch, 2026-12-25): clamp the
+    // static window to what fits in the BAR1 VAS after bar1Offset and a
+    // 512MB dynamic/userD pad. Without this the FB>BAR1 case could only
+    // be reached by forcing, which RM rejects (see Supported_TU102).
+    // staticBar1.size (recorded below) is what kbusGetBar1P2PDmaInfo and
+    // peers use as the peer-FB DMA window, so P2P is automatically
+    // bounded to the clamped region.
+    //
+    {
+        NvU64 bar1VaTotal =
+            RM_ALIGN_DOWN(pKernelBus->bar1[gfid].mappableLength,
+                          RM_PAGE_SIZE_2M);
+
+        if (bar1VaTotal >= bar1Offset + bar1MapSize)
+        {
+            // fits (normal path) - map whole client FB
+        }
+        else if (bar1VaTotal > bar1Offset + RM_PAGE_SIZE_512M + RM_PAGE_SIZE_2M)
+        {
+            bar1MapSize = RM_ALIGN_DOWN(bar1VaTotal - bar1Offset -
+                                        RM_PAGE_SIZE_512M, RM_PAGE_SIZE_2M);
+            NV_PRINTF(LEVEL_WARNING,
+                      "Static BAR1: clamped FB map to 0x%llx (BAR1 VAS 0x%llx offset 0x%llx)\n",
+                      bar1MapSize, bar1VaTotal, bar1Offset);
+        }
+        else
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Static BAR1: BAR1 VAS 0x%llx too small even clamped\n",
+                      bar1VaTotal);
+            return NV_ERR_NOT_SUPPORTED;
+        }
+    }
 
     //
     // The static mapping is not backed by an allocated physical FB.
