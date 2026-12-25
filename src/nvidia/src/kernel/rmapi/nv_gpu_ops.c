@@ -98,6 +98,7 @@
 #include <ampere/ga100/dev_runlist.h>
 #include <containers/queue.h>
 #include <core/locks.h>
+#include <gpu/bif/kernel_bif.h>
 #include <gpu/bus/kern_bus.h>
 #include <gpu/bus/p2p_api.h>
 #include <gpu/device/device.h>
@@ -122,6 +123,7 @@
 #include <kernel/rmapi/mapping_list.h>
 #include <mem_mgr/fabric_vaspace.h>
 #include <mem_mgr/gpu_vaspace.h>
+#include <mem_mgr/io_vaspace.h>
 #include <mem_mgr/vaspace.h>
 #include <mmu/gmmu_fmt.h>
 #include <nv_uvm_types.h>
@@ -229,7 +231,18 @@ typedef struct
 
     NvHandle       hP2pObject;
     PORT_ATOMIC NvU64 p2pObjectRef;
+
+    // Each duped peer allocation owns at most one dynamic BAR1 window.  The
+    // list is protected by pDynBar1Mutex; remote-GPU budget accounting is
+    // serialized by the remote GPU lock.
+    struct gpuDynBar1P2PMapping *pDynBar1List;
+    PORT_MUTEX                  *pDynBar1Mutex;
+    NvU64                        dynBar1MappedBytes;
+    NvBool                       bDynBar1Draining;
 } subDeviceDesc;
+
+static NV_STATUS _nvGpuOpsDynBar1DestroyAll(subDeviceDesc *rmSubDevice);
+static NV_STATUS _nvGpuOpsDynBar1CheckRemoteGpu(OBJGPU *pGpu);
 
 struct gpuSession
 {
@@ -1974,6 +1987,13 @@ static NV_STATUS nvGpuOpsRmSubDeviceCreate(struct gpuDevice *device)
 
     portMemSet(rmSubDevice, 0, sizeof(*rmSubDevice));
 
+    rmSubDevice->pDynBar1Mutex = portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
+    if (rmSubDevice->pDynBar1Mutex == NULL)
+    {
+        status = NV_ERR_NO_MEMORY;
+        goto cleanup_subdevice_desc;
+    }
+
     device->rmSubDevice = rmSubDevice;
     rmSubDevice->refCount = 1;
     nv2080AllocParams.subDeviceId = device->subdeviceInstance;
@@ -2002,6 +2022,8 @@ static NV_STATUS nvGpuOpsRmSubDeviceCreate(struct gpuDevice *device)
 cleanup_subdevice:
     pRmApi->Free(pRmApi, session->handle, device->subhandle);
 cleanup_subdevice_desc:
+    if (rmSubDevice->pDynBar1Mutex != NULL)
+        portSyncMutexDestroy(rmSubDevice->pDynBar1Mutex);
     portMemFree(rmSubDevice);
 cleanup_locks:
     portSyncRwLockReleaseWrite(rmDevice->btreeLock);
@@ -2261,33 +2283,6 @@ static NV_STATUS getPCIELinkRateMBps(NvHandle hClient, NvHandle hSubDevice, NvU3
     return status;
 }
 
-static NV_STATUS _nvGpuOpsGetDeviceArchByGpuId(struct gpuSession *session,
-                                               NvU32 gpuId,
-                                               NvU32 *arch)
-{
-    PNODE     btreeNode = NULL;
-    NV_STATUS status    = NV_ERR_OBJECT_NOT_FOUND;
-
-    portSyncRwLockAcquireRead(session->devicesLock);
-    btreeEnumStart(0, &btreeNode, session->devices);
-
-    while (btreeNode != NULL)
-    {
-        deviceDesc *device = btreeNode->Data;
-
-        if (device->gpuId == gpuId)
-        {
-            *arch = device->arch;
-            status = NV_OK;
-            break;
-        }
-        btreeEnumNext(&btreeNode, session->devices);
-    }
-
-    portSyncRwLockReleaseRead(session->devicesLock);
-    return status;
-}
-
 NV_STATUS nvGpuOpsDeviceCreate(struct gpuSession *session,
                                const gpuInfo *pGpuInfo,
                                const NvProcessorUuid *gpuUuid,
@@ -2476,6 +2471,7 @@ NV_STATUS nvGpuOpsDeviceDestroy(struct gpuDevice *device)
     RM_API        *pRmApi      = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
     NV_STATUS      status      = NV_OK;
     OBJGPU        *pGpu        = NULL;
+    NvBool         bApiLockTaken = NV_FALSE;
 
     status = _nvGpuOpsGetGpuFromDevice(device, &pGpu);
 
@@ -2488,6 +2484,46 @@ NV_STATUS nvGpuOpsDeviceDestroy(struct gpuDevice *device)
 
     if (rmSubDevice->refCount == 0)
     {
+        // Drain only after the last reference is gone, so no new dynamic window
+        // can be published while the backing subdevice is being destroyed.
+        // Keep the API lock through the remote-owner check.  Each individual
+        // teardown takes only its remote GPU lock when necessary.
+        if (((pGpu != NULL) || (rmSubDevice->pDynBar1List != NULL)) &&
+            !rmapiLockIsOwner())
+        {
+            // rmapiLockAcquire() requires that no GPU lock is already held.
+            if (rmGpuLocksGetOwnedMask() != 0)
+            {
+                status = NV_ERR_INVALID_LOCK_STATE;
+                goto restore_refcount;
+            }
+
+            status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ,
+                                      RM_LOCK_MODULES_GPU_OPS);
+            if (status != NV_OK)
+                goto restore_refcount;
+            bApiLockTaken = NV_TRUE;
+        }
+
+        if (rmSubDevice->pDynBar1List != NULL)
+        {
+            status = _nvGpuOpsDynBar1DestroyAll(rmSubDevice);
+            if (status != NV_OK)
+                goto restore_refcount;
+        }
+
+        // A GPU can be the remote owner of windows tracked by other devices.
+        // Refuse its destruction while any such window remains live.
+        status = _nvGpuOpsDynBar1CheckRemoteGpu(pGpu);
+        if (status != NV_OK)
+            goto restore_refcount;
+
+        if (bApiLockTaken)
+        {
+            rmapiLockRelease();
+            bApiLockTaken = NV_FALSE;
+        }
+
         gpuDeviceDestroyUsermodeRegion(device);
 
         gpuDeviceRmSubDeviceDeinitNvlink(device);
@@ -2502,6 +2538,10 @@ NV_STATUS nvGpuOpsDeviceDestroy(struct gpuDevice *device)
 
         NV_ASSERT(rmSubDevice->hP2pObject == 0);
         NV_ASSERT(rmSubDevice->p2pObjectRef == 0);
+        NV_ASSERT(rmSubDevice->pDynBar1List == NULL);
+
+        if (rmSubDevice->pDynBar1Mutex != NULL)
+            portSyncMutexDestroy(rmSubDevice->pDynBar1Mutex);
 
         portMemFree(rmSubDevice);
         portSyncRwLockReleaseWrite(rmDevice->btreeLock);
@@ -2516,6 +2556,14 @@ NV_STATUS nvGpuOpsDeviceDestroy(struct gpuDevice *device)
 
     portMemFree(device);
     return NV_OK;
+
+restore_refcount:
+    // A failed drain leaves the descriptor and its backing handles alive so
+    // teardown can be retried without freeing VRAM underneath a live window.
+    if (bApiLockTaken)
+        rmapiLockRelease();
+    rmSubDevice->refCount++;
+    return status;
 }
 
 NV_STATUS nvGpuOpsOwnPageFaultIntr(struct gpuDevice *device,
@@ -3321,14 +3369,19 @@ static NV_STATUS getNvlinkP2PCaps(struct gpuDevice *device1,
 
 // TODO: Bug 3264814: [HOPPER][RM] Support Bar1 P2P PCIE Atomics
 // The logic here should consider bus topology and routing between
-// the two GPUs.
+// the two GPUs. Mixed-architecture BAR1 mappings remain non-coherent until
+// that routing and the atomic protocol compatibility have been validated.
 NvBool _nvGpuOpsIsBar1P2pAtomicEnabled(struct gpuSession *session, OBJGPU *pMappingGpu, OBJGPU *pOwningGpu)
 {
-    NvU32 arch;
-    NV_STATUS status = _nvGpuOpsGetDeviceArchByGpuId(session, pOwningGpu->gpuId, &arch);
+    // The caller keeps these GPU objects alive. Reading their architecture
+    // avoids taking devicesLock under RMAPI/client locks during external
+    // allocation maps.
+    NvU32 owningArch = gpuGetChipArch(pOwningGpu);
 
-    NV_ASSERT_OR_RETURN(status == NV_OK, 0);
-    return arch >= GPU_ARCHITECTURE_BLACKWELL_GB1XX;
+    if (pMappingGpu != NULL && gpuGetChipArch(pMappingGpu) != owningArch)
+        return NV_FALSE;
+
+    return owningArch >= GPU_ARCHITECTURE_BLACKWELL_GB1XX;
 }
 
 NV_STATUS nvGpuOpsGetP2PCaps(struct gpuDevice *device1,
@@ -3432,26 +3485,47 @@ NV_STATUS nvGpuOpsGetP2PCaps(struct gpuDevice *device1,
                 OBJGPU *pLocalGpu    = gpumgrGetGpuFromId(device1->gpuId);
                 OBJGPU *pRemoteGpu   = gpumgrGetGpuFromId(device2->gpuId);
 
-                // Get BAR1 P2P DMA info using from local to peer
-                NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
-                    kbusGetBar1P2PDmaInfo_HAL(pLocalGpu,
-                                              pRemoteGpu,
-                                              GPU_GET_KERNEL_BUS(pRemoteGpu),
-                                              &p2pCapsParams->bar1DmaAddress[0],
-                                              &p2pCapsParams->bar1DmaSize[0]),
-                    cleanup);
+                // Dynamic peers have per-allocation windows, not a whole-FB
+                // DMA region. UVM managed peer copies require that global
+                // region and are not supported by the dynamic path.
+                // [0] = local accessing remote -> reads the remote GPU's
+                // static region.
+                if (kbusIsStaticBar1Enabled(pRemoteGpu, GPU_GET_KERNEL_BUS(pRemoteGpu)))
+                {
+                    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                        kbusGetBar1P2PDmaInfo_HAL(pLocalGpu,
+                                                  pRemoteGpu,
+                                                  GPU_GET_KERNEL_BUS(pRemoteGpu),
+                                                  &p2pCapsParams->bar1DmaAddress[0],
+                                                  &p2pCapsParams->bar1DmaSize[0]),
+                        cleanup);
+                }
+                else
+                {
+                    p2pCapsParams->bar1DmaAddress[0] = 0;
+                    p2pCapsParams->bar1DmaSize[0] = 0;
+                }
                 p2pCapsParams->bar1PcieAtomics[0] = _nvGpuOpsIsBar1P2pAtomicEnabled(device1->session,
                                                                                     pLocalGpu,
                                                                                     pRemoteGpu);
 
-                // Get BAR1 P2P DMA info using from peer to local
-                NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
-                    kbusGetBar1P2PDmaInfo_HAL(pRemoteGpu,
-                                              pLocalGpu,
-                                              GPU_GET_KERNEL_BUS(pLocalGpu),
-                                              &p2pCapsParams->bar1DmaAddress[1],
-                                              &p2pCapsParams->bar1DmaSize[1]),
-                    cleanup);
+                // [1] = remote accessing local -> reads the local GPU's
+                // static region.
+                if (kbusIsStaticBar1Enabled(pLocalGpu, GPU_GET_KERNEL_BUS(pLocalGpu)))
+                {
+                    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                        kbusGetBar1P2PDmaInfo_HAL(pRemoteGpu,
+                                                  pLocalGpu,
+                                                  GPU_GET_KERNEL_BUS(pLocalGpu),
+                                                  &p2pCapsParams->bar1DmaAddress[1],
+                                                  &p2pCapsParams->bar1DmaSize[1]),
+                        cleanup);
+                }
+                else
+                {
+                    p2pCapsParams->bar1DmaAddress[1] = 0;
+                    p2pCapsParams->bar1DmaSize[1] = 0;
+                }
                 p2pCapsParams->bar1PcieAtomics[1] = _nvGpuOpsIsBar1P2pAtomicEnabled(device2->session,
                                                                                     pRemoteGpu,
                                                                                     pLocalGpu);
@@ -3745,7 +3819,754 @@ done:
     return status;
 }
 
+// Each duped peer allocation owns one contiguous BAR1 VA window on the remote
+// GPU and an IOMMU mapping in the accessing GPU.  Windows are never slid while
+// the duped handle is live; a later mapping request reuses the same window.
+typedef struct gpuDynBar1P2PMapping
+{
+    struct gpuDynBar1P2PMapping *pNext;
+    NvHandle            hDupMemory;
+    NvU32               mappingGpuInstance;
+    OBJGPU             *pRemoteGpu;
+    MEMORY_DESCRIPTOR  *pAllocMemDesc;
+    MEMORY_DESCRIPTOR  *pWindowMemDesc;
+    MemoryRange         mapRange;       // logical BAR1 range returned by the map
+    MemoryRange         vaRange;        // actual reserved VA allocation
+    MemoryArea          memArea;        // points at vaRange for unmap
+    NvU64               size;           // logical bytes in the allocation
+    NvU64               budgetSize;     // reserved VA bytes, including padding
+    NvU64               mapLength;      // mapped bytes, including page prefix
+    NvU64               pageOffset;     // logical byte zero within vaRange
+    NvU32               iovaspaceId;
+    RmPhysAddr          windowDmaBase;  // source IOVA of logical byte zero
+    NV_STATUS           teardownStatus;
+    NvBool              bBar1Mapped;
+    NvBool              bMemAreaValid;
+    NvBool              bIommuMapped;
+    NvBool              bAllocRef;
+    NvBool              bBudgetReserved;
+    NvBool              bAccounted;
+    NvBool              bDraining;
+    NvBool              bTeardownFailed;
+} gpuDynBar1P2PMapping;
+
+// Both arrays are protected by the remote GPU lock.  The count lets device
+// teardown refuse to destroy a GPU which is still a remote window owner.
+static NvU64 g_dynBar1P2PRemoteMappedBytes[NV_MAX_DEVICES];
+static NvU32 g_dynBar1P2PRemoteWindowCount[NV_MAX_DEVICES];
+
+// Caller must hold rmSubDevice->pDynBar1Mutex.
+static gpuDynBar1P2PMapping *
+_nvGpuOpsDynBar1Find(subDeviceDesc *rmSubDevice, NvHandle hDupMemory)
+{
+    gpuDynBar1P2PMapping *pMap;
+
+    for (pMap = rmSubDevice->pDynBar1List; pMap != NULL; pMap = pMap->pNext)
+    {
+        if (pMap->hDupMemory == hDupMemory)
+            return pMap;
+    }
+    return NULL;
+}
+
+// Pure budget check (no commit).  Caller must hold the remote GPU lock.
+// Used as a fail-fast gate before BAR1 VA allocation so an over-budget
+// window is refused with one rate-limited line here instead of driving the
+// VA allocator to probe every free aperture fragment (one log line each).
+static NV_STATUS
+_nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU64 size)
+{
+    extern unsigned int nv_dynbar1_reserve_mb;
+    extern NvBool nv_dynbar1_log_ratelimit(void);
+    NvU32 remoteInst = gpuGetInstance(pRemoteGpu);
+    NvU32 reserveMb = nv_dynbar1_reserve_mb;
+    NvU64 reserve;
+    NvU64 bar1Size;
+    NvU64 mapped;
+
+    if (remoteInst >= NV_MAX_DEVICES)
+        return NV_ERR_INVALID_STATE;
+
+    if (reserveMb < 8)
+        reserveMb = 8;
+    if (reserveMb > 192)
+        reserveMb = 192;
+    reserve = (NvU64)reserveMb << 20;
+    bar1Size = kbusGetPciBarSize(GPU_GET_KERNEL_BUS(pRemoteGpu), 1);
+    mapped = g_dynBar1P2PRemoteMappedBytes[remoteInst];
+
+    // Use subtraction only after proving the operands are ordered.  This
+    // rejects an oversized map and overflow without wrapping the budget.
+    if ((bar1Size <= reserve) || (size == 0) ||
+        (size > bar1Size - reserve) ||
+        (mapped > (bar1Size - reserve) - size))
+    {
+        if (nv_dynbar1_log_ratelimit())
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "METHOD3: peer window refused on GPU%u: mapped=0x%llx "
+                      "request=0x%llx BAR1=0x%llx reserve=0x%llx\n",
+                      remoteInst, mapped, size, bar1Size, reserve);
+        }
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
+    return NV_OK;
+}
+
+static NV_STATUS
+_nvGpuOpsDynBar1BudgetReserve(OBJGPU *pRemoteGpu, NvU64 size)
+{
+    NvU32 remoteInst = gpuGetInstance(pRemoteGpu);
+    NvU64 mapped;
+    NV_STATUS status;
+
+    status = _nvGpuOpsDynBar1BudgetCheck(pRemoteGpu, size);
+    if (status != NV_OK)
+        return status;
+
+    mapped = g_dynBar1P2PRemoteMappedBytes[remoteInst];
+    g_dynBar1P2PRemoteMappedBytes[remoteInst] = mapped + size;
+    g_dynBar1P2PRemoteWindowCount[remoteInst]++;
+    return NV_OK;
+}
+
+// Caller must hold the remote GPU lock and have validated the accounting.
+static void
+_nvGpuOpsDynBar1BudgetRelease(OBJGPU *pRemoteGpu, NvU64 size)
+{
+    NvU32 remoteInst = gpuGetInstance(pRemoteGpu);
+
+    NV_ASSERT(remoteInst < NV_MAX_DEVICES);
+    if (remoteInst >= NV_MAX_DEVICES)
+        return;
+
+    NV_ASSERT((g_dynBar1P2PRemoteWindowCount[remoteInst] != 0) &&
+              (g_dynBar1P2PRemoteMappedBytes[remoteInst] >= size));
+    if ((g_dynBar1P2PRemoteWindowCount[remoteInst] == 0) ||
+        (g_dynBar1P2PRemoteMappedBytes[remoteInst] < size))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "METHOD3: invalid peer-window budget release on GPU%u: "
+                  "mapped=0x%llx release=0x%llx count=%u\n",
+                  remoteInst, g_dynBar1P2PRemoteMappedBytes[remoteInst], size,
+                  g_dynBar1P2PRemoteWindowCount[remoteInst]);
+        return;
+    }
+
+    g_dynBar1P2PRemoteMappedBytes[remoteInst] -= size;
+    g_dynBar1P2PRemoteWindowCount[remoteInst]--;
+}
+
+// Creation is called by nvGpuOpsGetExternalAllocPtesOrPhysAddrs(), which owns
+// the RMAPI lock and all GPU locks.  Do not acquire another lock set here.
+static NV_STATUS
+_nvGpuOpsDynBar1RequireCreateLocks(void)
+{
+    if (!rmapiLockIsOwner() || !rmGpuLockIsOwner())
+        return NV_ERR_INVALID_LOCK_STATE;
+    return NV_OK;
+}
+
+// FreeDupedHandle deliberately enters with no GPU locks.  It may take only the
+// remote GPU lock for BAR1 teardown; it must never turn this into the all-GPU
+// lock set used by mapping creation.
+static NV_STATUS
+_nvGpuOpsDynBar1LockRemote(OBJGPU *pRemoteGpu, NvBool *pLockTaken)
+{
+    NvU32 remoteInst;
+    NV_STATUS status;
+
+    *pLockTaken = NV_FALSE;
+    if (pRemoteGpu == NULL)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    remoteInst = gpuGetInstance(pRemoteGpu);
+    if (remoteInst >= NV_MAX_DEVICES)
+        return NV_ERR_INVALID_STATE;
+
+    if (rmDeviceGpuLockIsOwner(remoteInst) || rmGpuLockIsOwner())
+        return NV_OK;
+
+    // Acquiring a second GPU lock while holding an unrelated subset can invert
+    // the lock order with another client.  Refuse that state instead.
+    if (rmGpuLocksGetOwnedMask() != 0)
+        return NV_ERR_INVALID_LOCK_STATE;
+
+    status = rmDeviceGpuLocksAcquire(pRemoteGpu, GPUS_LOCK_FLAGS_NONE,
+                                     RM_LOCK_MODULES_P2P);
+    if (status == NV_OK)
+        *pLockTaken = NV_TRUE;
+    return status;
+}
+
+static void
+_nvGpuOpsDynBar1UnlockRemote(OBJGPU *pRemoteGpu, NvBool bLockTaken)
+{
+    if (bLockTaken)
+        rmDeviceGpuLocksRelease(pRemoteGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+}
+
+// A GPU which owns another client's dynamic windows must not be destroyed.
+// The caller holds the RMAPI lock; take only this GPU's lock for the check.
+static NV_STATUS
+_nvGpuOpsDynBar1CheckRemoteGpu(OBJGPU *pGpu)
+{
+    NvBool bLockTaken = NV_FALSE;
+    NvU32 gpuInst;
+    NV_STATUS status;
+
+    if (pGpu == NULL)
+        return NV_OK;
+
+    gpuInst = gpuGetInstance(pGpu);
+    if (gpuInst >= NV_MAX_DEVICES)
+        return NV_ERR_INVALID_STATE;
+
+    status = _nvGpuOpsDynBar1LockRemote(pGpu, &bLockTaken);
+    if (status != NV_OK)
+        return status;
+
+    status = (g_dynBar1P2PRemoteWindowCount[gpuInst] == 0) ?
+             NV_OK : NV_ERR_IN_USE;
+    _nvGpuOpsDynBar1UnlockRemote(pGpu, bLockTaken);
+    return status;
+}
+
+// Release resources owned by pMap.  The remote GPU lock is held.  If pMap is
+// linked, the caller also holds rmSubDevice->pDynBar1Mutex.  The source IOVA
+// mapping is removed first so a stale source PTE can never alias a reused BAR1
+// VA block.  A failed BAR1 unmap leaves the record and its budget accounted for
+// retry; the duped handle must remain alive in that case.
+static NV_STATUS
+_nvGpuOpsDynBar1ReleaseResources(subDeviceDesc *rmSubDevice,
+                                 gpuDynBar1P2PMapping *pMap)
+{
+    OBJGPU *pRemoteGpu = pMap->pRemoteGpu;
+    KernelBus *pRemoteKernelBus;
+    NvU32 remoteInst;
+    NV_STATUS status = NV_OK;
+
+    if ((rmSubDevice == NULL) || (pRemoteGpu == NULL))
+        return NV_ERR_INVALID_STATE;
+
+    remoteInst = gpuGetInstance(pRemoteGpu);
+    if (remoteInst >= NV_MAX_DEVICES)
+        return NV_ERR_INVALID_STATE;
+
+    if ((pMap->bAccounted &&
+         (rmSubDevice->dynBar1MappedBytes < pMap->budgetSize)) ||
+        (pMap->bBudgetReserved &&
+         ((g_dynBar1P2PRemoteWindowCount[remoteInst] == 0) ||
+          (g_dynBar1P2PRemoteMappedBytes[remoteInst] < pMap->budgetSize))))
+    {
+        return NV_ERR_INVALID_STATE;
+    }
+
+    if (pMap->bBar1Mapped &&
+        (!pMap->bMemAreaValid || (pMap->pAllocMemDesc == NULL) ||
+         (pMap->memArea.pRanges == NULL) || (pMap->memArea.numRanges != 1) ||
+         (pMap->memArea.pRanges[0].size == 0)))
+    {
+        return NV_ERR_INVALID_STATE;
+    }
+    if (pMap->bIommuMapped && (pMap->pWindowMemDesc == NULL))
+        return NV_ERR_INVALID_STATE;
+
+    // Remove source-visible mappings before invalidating the remote BAR1 PTEs.
+    if (pMap->bIommuMapped)
+    {
+        memdescUnmapIommu(pMap->pWindowMemDesc, pMap->iovaspaceId);
+        pMap->bIommuMapped = NV_FALSE;
+    }
+    if (pMap->pWindowMemDesc != NULL)
+    {
+        memdescDestroy(pMap->pWindowMemDesc);
+        pMap->pWindowMemDesc = NULL;
+    }
+
+    if (pMap->bBar1Mapped)
+    {
+        pRemoteKernelBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
+        status = kbusUnmapFbAperture_HAL(pRemoteGpu, pRemoteKernelBus,
+                                         pMap->pAllocMemDesc, pMap->memArea,
+                                         BUS_MAP_FB_FLAGS_MAP_UNICAST |
+                                         BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA |
+                                         BUS_MAP_FB_FLAGS_DYNAMIC_P2P);
+        if (status != NV_OK)
+            return status;
+        pMap->bBar1Mapped = NV_FALSE;
+    }
+
+    if (pMap->bAllocRef)
+    {
+        memdescDestroy(pMap->pAllocMemDesc);
+        pMap->pAllocMemDesc = NULL;
+        pMap->bAllocRef = NV_FALSE;
+    }
+    if (pMap->bBudgetReserved)
+    {
+        _nvGpuOpsDynBar1BudgetRelease(pRemoteGpu, pMap->budgetSize);
+        pMap->bBudgetReserved = NV_FALSE;
+    }
+    if (pMap->bAccounted)
+    {
+        rmSubDevice->dynBar1MappedBytes -= pMap->budgetSize;
+        pMap->bAccounted = NV_FALSE;
+    }
+
+    return NV_OK;
+}
+
+static void
+_nvGpuOpsDynBar1RetainFailed(subDeviceDesc *rmSubDevice,
+                             gpuDynBar1P2PMapping *pMap,
+                             NV_STATUS teardownStatus)
+{
+    NV_ASSERT((rmSubDevice != NULL) && (pMap != NULL));
+    NV_ASSERT(pMap->pNext == NULL);
+
+    pMap->bTeardownFailed = NV_TRUE;
+    pMap->teardownStatus = teardownStatus;
+    pMap->pNext = rmSubDevice->pDynBar1List;
+    rmSubDevice->pDynBar1List = pMap;
+}
+
+//
+// Map pAllocMemDesc into pRemoteGpu's BAR1 and map that BAR1 window into
+// pMappingGpu's IOVA space.  The caller holds the list mutex and all GPU locks.
+//
+static NV_STATUS
+_nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
+                       OBJGPU *pMappingGpu,
+                       OBJGPU *pRemoteGpu,
+                       MEMORY_DESCRIPTOR *pAllocMemDesc,
+                       NvHandle hDupMemory,
+                       RmPhysAddr *pWindowDmaBase)
+{
+    extern unsigned long long nv_dynbar1_calib;
+    extern unsigned long long nv_dynbar1_delta;
+    NV_STATUS status = NV_OK;
+    NV_STATUS cleanupStatus;
+    KernelBus *pRemoteKernelBus;
+    MEMORY_DESCRIPTOR *pWin = NULL;
+    DynBar1P2PWindowMapContext mapCtx;
+    MemoryRange logicalRange;
+    NvU64 mapSize;
+    NvU64 mappedTotal;
+    NvU64 windowPhys = 0;
+    NvU64 windowEnd = 0;
+    NvU64 bar1CpuBase;
+    NvU64 bar1CpuEnd = 0;
+    NvU64 bar1Size;
+    NvU64 dmaBase = 0;
+    NvU64 dmaEnd = 0;
+    NvU64 logicalDmaEnd = 0;
+    NvU64 logicalStart = 0;
+    gpuDynBar1P2PMapping *pMap = NULL;
+    NvU32 remoteInst;
+
+    if ((rmSubDevice == NULL) || (pMappingGpu == NULL) ||
+        (pRemoteGpu == NULL) || (pAllocMemDesc == NULL) ||
+        (pWindowDmaBase == NULL))
+        return NV_ERR_INVALID_ARGUMENT;
+
+    status = _nvGpuOpsDynBar1RequireCreateLocks();
+    if (status != NV_OK)
+        return status;
+
+    remoteInst = gpuGetInstance(pRemoteGpu);
+    if (remoteInst >= NV_MAX_DEVICES)
+        return NV_ERR_INVALID_STATE;
+
+    if ((pMappingGpu == pRemoteGpu) ||
+        !dynBar1P2PIsArmed(pRemoteGpu) ||
+        kbusIsStaticBar1Enabled(pRemoteGpu, GPU_GET_KERNEL_BUS(pRemoteGpu)))
+        return NV_ERR_NOT_SUPPORTED;
+
+    if (pMappingGpu->busInfo.iovaspaceId == NV_IOVA_DOMAIN_NONE)
+        return NV_ERR_NOT_SUPPORTED;
+
+    // Calibration knobs can displace peer writes; never use them for a window.
+    if ((nv_dynbar1_calib != 0) || (nv_dynbar1_delta != 0))
+        return NV_ERR_NOT_SUPPORTED;
+
+    mapSize = memdescGetSize(pAllocMemDesc);
+    bar1Size = kbusGetPciBarSize(GPU_GET_KERNEL_BUS(pRemoteGpu), 1);
+    if ((mapSize == 0) || (mapSize > pAllocMemDesc->ActualSize) ||
+        (mapSize > bar1Size))
+        return NV_ERR_INVALID_ARGUMENT;
+
+    if (!rmDeviceGpuLockIsOwner(remoteInst))
+        return NV_ERR_INVALID_LOCK_STATE;
+
+    //
+    // Fail fast on budget before touching the BAR1 VA allocator: an
+    // over-budget window must be refused here with one rate-limited line,
+    // not by letting the VA allocator probe every free aperture fragment
+    // (one error line each).  Uses 2 MB-rounded mapSize as an estimate; the
+    // exact rounded vaSize is still charged after the map below.  Requires
+    // the remote GPU lock, which the check above just enforced.
+    //
+    status = _nvGpuOpsDynBar1BudgetCheck(pRemoteGpu,
+                (mapSize + (RM_PAGE_SIZE_2M - 1)) & ~(NvU64)(RM_PAGE_SIZE_2M - 1));
+    if (status != NV_OK)
+        return status;
+
+    pMap = portMemAllocNonPaged(sizeof(*pMap));
+    if (pMap == NULL)
+        return NV_ERR_NO_MEMORY;
+    portMemSet(pMap, 0, sizeof(*pMap));
+
+    pMap->hDupMemory = hDupMemory;
+    pMap->mappingGpuInstance = gpuGetInstance(pMappingGpu);
+    pMap->pRemoteGpu = pRemoteGpu;
+    pMap->pAllocMemDesc = pAllocMemDesc;
+    pMap->size = mapSize;
+    pMap->iovaspaceId = pMappingGpu->busInfo.iovaspaceId;
+    pMap->mapRange = mrangeMake(0, mapSize);
+    pMap->memArea.pRanges = &pMap->mapRange;
+    pMap->memArea.numRanges = 1;
+
+    portMemSet(&mapCtx, 0, sizeof(mapCtx));
+    mapCtx.pPrev = g_dynBar1P2PWindowMapContext[remoteInst];
+    g_dynBar1P2PWindowMapContext[remoteInst] = &mapCtx;
+    pRemoteKernelBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
+    status = kbusMapFbAperture_HAL(pRemoteGpu, pRemoteKernelBus,
+                                   pAllocMemDesc, mrangeMake(0, mapSize),
+                                   &pMap->memArea,
+                                   BUS_MAP_FB_FLAGS_MAP_UNICAST |
+                                   BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA |
+                                   BUS_MAP_FB_FLAGS_DYNAMIC_P2P,
+                                   NULL);
+    g_dynBar1P2PWindowMapContext[remoteInst] = mapCtx.pPrev;
+    if (status != NV_OK)
+        goto fail;
+
+    pMap->bBar1Mapped = NV_TRUE;
+    logicalRange = pMap->mapRange;
+
+    // Save the actual allocation before doing any further validation.  If the
+    // allocator returned an unusable result, retain the record rather than
+    // passing an unknown address to unmap.
+    if (mapCtx.bValid && (logicalRange.size != 0) && (mapCtx.vaSize != 0))
+    {
+        pMap->vaRange = mrangeMake(mapCtx.vaLo, mapCtx.vaSize);
+        pMap->memArea.pRanges = &pMap->vaRange;
+        pMap->memArea.numRanges = 1;
+        pMap->bMemAreaValid = NV_TRUE;
+        pMap->budgetSize = mapCtx.vaSize;
+        pMap->mapLength = mapCtx.mapLength;
+        pMap->pageOffset = mapCtx.pageOffset;
+    }
+
+    if (!mapCtx.bValid || !pMap->bMemAreaValid ||
+        (logicalRange.size != mapSize) ||
+        (mapCtx.mapLength == 0) || (mapCtx.vaSize < mapCtx.mapLength) ||
+        ((mapCtx.vaLo & (RM_PAGE_SIZE_2M - 1)) != 0) ||
+        ((mapCtx.vaSize & (RM_PAGE_SIZE_2M - 1)) != 0) ||
+        ((mapCtx.mapLength & (RM_PAGE_SIZE - 1)) != 0) ||
+        (mapCtx.vaLo > (NV_U64_MAX - mapCtx.vaSize)) ||
+        (mapSize > mapCtx.mapLength) ||
+        (mapCtx.pageOffset > (mapCtx.mapLength - mapSize)) ||
+        !portSafeAddU64(mapCtx.vaLo, mapCtx.pageOffset, &logicalStart) ||
+        (logicalRange.start != logicalStart) ||
+        (mapCtx.vaSize > bar1Size) ||
+        (mapCtx.vaLo > (bar1Size - mapCtx.vaSize)))
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto fail;
+    }
+
+    // The remote lock makes this reservation atomic with respect to all other
+    // clients.  Charge the actual rounded VA allocation, not just mapSize.
+    status = _nvGpuOpsDynBar1BudgetReserve(pRemoteGpu, pMap->budgetSize);
+    if (status != NV_OK)
+        goto fail;
+    pMap->bBudgetReserved = NV_TRUE;
+
+    if (!portSafeAddU64(rmSubDevice->dynBar1MappedBytes, pMap->budgetSize,
+                        &mappedTotal))
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto fail;
+    }
+    rmSubDevice->dynBar1MappedBytes = mappedTotal;
+    pMap->bAccounted = NV_TRUE;
+
+    // Keep the allocation descriptor alive until BAR1 unmap has completed.
+    memdescAddRef(pAllocMemDesc);
+    pMap->bAllocRef = NV_TRUE;
+
+    bar1CpuBase = gpumgrGetGpuPhysFbAddr(pRemoteGpu);
+    if (!portSafeAddU64(bar1CpuBase, bar1Size - 1, &bar1CpuEnd) ||
+        !portSafeAddU64(bar1CpuBase, mapCtx.vaLo, &windowPhys) ||
+        !portSafeAddU64(windowPhys, mapCtx.mapLength - 1, &windowEnd) ||
+        (windowPhys < bar1CpuBase) || (windowEnd > bar1CpuEnd))
+    {
+        status = NV_ERR_INVALID_ADDRESS;
+        goto fail;
+    }
+
+    // Describe the complete mapped allocation, including any physical-page
+    // prefix.  The logical window starts at pageOffset within this descriptor.
+    status = memdescCreate(&pWin, pRemoteGpu, mapCtx.mapLength, 0,
+                           NV_MEMORY_CONTIGUOUS, ADDR_SYSMEM,
+                           NV_MEMORY_UNCACHED, MEMDESC_FLAGS_NONE);
+    if (status != NV_OK)
+        goto fail;
+    pMap->pWindowMemDesc = pWin;
+    memdescDescribe(pWin, ADDR_SYSMEM, windowPhys, mapCtx.mapLength);
+
+    if ((pWin->Size != mapCtx.mapLength) ||
+        (pWin->ActualSize < mapCtx.mapLength) ||
+        (pWin->ActualSize > mapCtx.vaSize) || (pWin->PageCount == 0) ||
+        (pWin->PageCount > (NV_U64_MAX / RM_PAGE_SIZE)) ||
+        ((pWin->PageCount * RM_PAGE_SIZE) < mapCtx.mapLength) ||
+        (pWin->PteAdjust > pWin->ActualSize) ||
+        (mapCtx.mapLength > (pWin->ActualSize - pWin->PteAdjust)))
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto fail;
+    }
+
+    status = memdescMapIommu(pWin, pMappingGpu->busInfo.iovaspaceId);
+    if (status != NV_OK)
+        goto fail;
+    pMap->bIommuMapped = NV_TRUE;
+
+    memdescGetPtePhysAddrsForGpu(pWin, pMappingGpu, AT_GPU, 0, 0, 1, &dmaBase);
+    if ((dmaBase == NV_U64_MAX) || (pWin->ActualSize == 0) ||
+        !portSafeAddU64(dmaBase, pWin->ActualSize - 1, &dmaEnd) ||
+        !portSafeAddU64(dmaBase, mapCtx.pageOffset, &pMap->windowDmaBase) ||
+        !portSafeAddU64(pMap->windowDmaBase, mapSize - 1, &logicalDmaEnd) ||
+        (logicalDmaEnd > dmaEnd) ||
+        (mapCtx.pageOffset > (pWin->ActualSize - mapSize)))
+    {
+        status = NV_ERR_INVALID_ADDRESS;
+        goto fail;
+    }
+
+    pMap->pNext = rmSubDevice->pDynBar1List;
+    rmSubDevice->pDynBar1List = pMap;
+    *pWindowDmaBase = pMap->windowDmaBase;
+
+    NV_PRINTF(LEVEL_INFO,
+              "METHOD3: dynamic BAR1 P2P map GPU%u->GPU%u hMem 0x%x "
+              "size=0x%llx va=0x%llx vaSize=0x%llx pageOffset=0x%llx "
+              "dmaBase=0x%llx\n",
+              pMap->mappingGpuInstance, remoteInst, hDupMemory, mapSize,
+              mapCtx.vaLo, mapCtx.vaSize, mapCtx.pageOffset,
+              pMap->windowDmaBase);
+    return NV_OK;
+
+fail:
+    if (status == NV_OK)
+        status = NV_ERR_INVALID_STATE;
+
+    // An unknown allocator result cannot be safely unmapped.  Keep the handle
+    // and its resources tracked instead of risking an untracked live window.
+    if (pMap->bBar1Mapped && !pMap->bMemAreaValid)
+    {
+        _nvGpuOpsDynBar1RetainFailed(rmSubDevice, pMap, status);
+        return status;
+    }
+
+    cleanupStatus = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pMap);
+    if (cleanupStatus != NV_OK)
+    {
+        _nvGpuOpsDynBar1RetainFailed(rmSubDevice, pMap, cleanupStatus);
+        return status;
+    }
+
+    portMemFree(pMap);
+    return status;
+}
+
+static NV_STATUS
+_nvGpuOpsDynBar1GetOrCreate(subDeviceDesc *rmSubDevice,
+                            OBJGPU *pMappingGpu,
+                            OBJGPU *pRemoteGpu,
+                            MEMORY_DESCRIPTOR *pAllocMemDesc,
+                            NvHandle hDupMemory,
+                            RmPhysAddr *pWindowDmaBase)
+{
+    NV_STATUS status;
+    gpuDynBar1P2PMapping *pMap;
+
+    if ((rmSubDevice == NULL) || (rmSubDevice->pDynBar1Mutex == NULL))
+        return NV_ERR_INVALID_STATE;
+
+    status = _nvGpuOpsDynBar1RequireCreateLocks();
+    if (status != NV_OK)
+        return status;
+
+    portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+    if (rmSubDevice->bDynBar1Draining)
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto out;
+    }
+
+    pMap = _nvGpuOpsDynBar1Find(rmSubDevice, hDupMemory);
+    if (pMap != NULL)
+    {
+        if (pMap->bDraining)
+            status = NV_ERR_INVALID_LOCK_STATE;
+        else if (pMap->bTeardownFailed)
+            status = pMap->teardownStatus;
+        else if ((pMap->mappingGpuInstance != gpuGetInstance(pMappingGpu)) ||
+                 (pMap->pRemoteGpu != pRemoteGpu) ||
+                 (pMap->pAllocMemDesc != pAllocMemDesc) ||
+                 (pMap->size != memdescGetSize(pAllocMemDesc)))
+            status = NV_ERR_INVALID_STATE;
+        else
+        {
+            *pWindowDmaBase = pMap->windowDmaBase;
+            status = NV_OK;
+        }
+    }
+    else
+    {
+        status = _nvGpuOpsDynBar1Create(rmSubDevice, pMappingGpu, pRemoteGpu,
+                                        pAllocMemDesc, hDupMemory, pWindowDmaBase);
+    }
+
+out:
+    portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+    return status;
+}
+
+static NV_STATUS
+_nvGpuOpsDynBar1Destroy(subDeviceDesc *rmSubDevice, NvHandle hDupMemory)
+{
+    gpuDynBar1P2PMapping *pMap = NULL;
+    gpuDynBar1P2PMapping *pPrev = NULL;
+    gpuDynBar1P2PMapping *pCur;
+    OBJGPU *pRemoteGpu;
+    NvBool bLockTaken = NV_FALSE;
+    NV_STATUS status;
+
+    if ((rmSubDevice == NULL) || (rmSubDevice->pDynBar1Mutex == NULL) ||
+        !rmapiLockIsOwner())
+        return NV_ERR_INVALID_STATE;
+
+    // Find and mark the record before waiting for the remote lock.  A draining
+    // record is never freed by another thread and is never reused for a map.
+    portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+    pMap = _nvGpuOpsDynBar1Find(rmSubDevice, hDupMemory);
+    if (pMap == NULL)
+    {
+        portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+        return NV_OK;
+    }
+    if (pMap->bDraining)
+    {
+        portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+        return NV_ERR_INVALID_LOCK_STATE;
+    }
+    pMap->bDraining = NV_TRUE;
+    pMap->teardownStatus = NV_OK;
+    pRemoteGpu = pMap->pRemoteGpu;
+    portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+
+    status = _nvGpuOpsDynBar1LockRemote(pRemoteGpu, &bLockTaken);
+    if (status != NV_OK)
+    {
+        portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+        pMap = _nvGpuOpsDynBar1Find(rmSubDevice, hDupMemory);
+        if (pMap != NULL)
+        {
+            pMap->bDraining = NV_FALSE;
+            pMap->bTeardownFailed = NV_TRUE;
+            pMap->teardownStatus = status;
+        }
+        portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+        return status;
+    }
+
+    // GPU-lock -> list-mutex order matches creation.  Re-find the record and
+    // its predecessor after acquiring both locks.
+    portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+    pPrev = NULL;
+    pMap = NULL;
+    for (pCur = rmSubDevice->pDynBar1List; pCur != NULL;
+         pPrev = pCur, pCur = pCur->pNext)
+    {
+        if (pCur->hDupMemory == hDupMemory)
+        {
+            pMap = pCur;
+            break;
+        }
+    }
+    if (pMap == NULL)
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto out;
+    }
+
+    status = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pMap);
+    if (status == NV_OK)
+    {
+        if (pPrev != NULL)
+            pPrev->pNext = pMap->pNext;
+        else
+            rmSubDevice->pDynBar1List = pMap->pNext;
+        portMemFree(pMap);
+    }
+    else
+    {
+        pMap->bDraining = NV_FALSE;
+        pMap->bTeardownFailed = NV_TRUE;
+        pMap->teardownStatus = status;
+    }
+
+out:
+    portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+    _nvGpuOpsDynBar1UnlockRemote(pRemoteGpu, bLockTaken);
+    return status;
+}
+
+static NV_STATUS
+_nvGpuOpsDynBar1DestroyAll(subDeviceDesc *rmSubDevice)
+{
+    NV_STATUS status = NV_OK;
+    NvHandle hDupMemory;
+
+    if ((rmSubDevice == NULL) || (rmSubDevice->pDynBar1Mutex == NULL))
+        return NV_ERR_INVALID_STATE;
+
+    portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+    rmSubDevice->bDynBar1Draining = NV_TRUE;
+    portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+
+    for (;;)
+    {
+        portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+        if (rmSubDevice->pDynBar1List == NULL)
+        {
+            rmSubDevice->bDynBar1Draining = NV_FALSE;
+            portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+            break;
+        }
+        hDupMemory = rmSubDevice->pDynBar1List->hDupMemory;
+        portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+
+        status = _nvGpuOpsDynBar1Destroy(rmSubDevice, hDupMemory);
+        if (status != NV_OK)
+        {
+            portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+            rmSubDevice->bDynBar1Draining = NV_FALSE;
+            portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+            return status;
+        }
+    }
+
+    return NV_OK;
+}
+
 static GMMU_APERTURE nvGpuOpsGetExternalAllocAperture(struct gpuSession *session,
+                                                      OBJGPU *pMappingGpu,
                                                       PMEMORY_DESCRIPTOR pMemDesc,
                                                       NvBool isIndirectPeerSupported,
                                                       NvBool isPeerSupported,
@@ -3763,7 +4584,7 @@ static GMMU_APERTURE nvGpuOpsGetExternalAllocAperture(struct gpuSession *session
 
         if (isBar1P2PSupported)
         {
-            if (_nvGpuOpsIsBar1P2pAtomicEnabled(session, NULL, pMemDesc->pGpu))
+            if (_nvGpuOpsIsBar1P2pAtomicEnabled(session, pMappingGpu, pMemDesc->pGpu))
             {
                 return GMMU_APERTURE_SYS_COH;
             }
@@ -4010,29 +4831,89 @@ nvGpuOpsMemGetPageSize
 }
 
 /*!
- * @brief: Encodes BAR1P2P addresses.
+ * @brief Encode BAR1 P2P offsets as addresses in a checked DMA window.
  *
- * This function prepends the dmaBaseAddress to a physical address in order
- * to generate an IOVA address from the IOVA address space.
- *
- * @param[in] pAddresses        : Array of physical addresses to be encoded.
- * @param[in] dmaBaseAddress    : IOVA base address.
- * @param[in] count             : Count of physical addresses.
+ * The input addresses are offsets from dmaBaseAddress.  Validate both the
+ * offset range and the final address calculation before modifying the array.
  */
-static void
+static NV_STATUS
 _nvGpuOpsEncodeBar1P2PAddrs
 (
     NvU64 *pAddresses,
     NvU64  dmaBaseAddress,
+    NvU64  dmaSize,
+    NvU64  pageSize,
     NvU64  count
 )
 {
-    NvU32 i;
+    NvU64 i;
+
+    if ((pAddresses == NULL) || (pageSize == 0) || (dmaSize == 0))
+        return NV_ERR_INVALID_ARGUMENT;
 
     for (i = 0; i < count; i++)
     {
-        pAddresses[i] = dmaBaseAddress + pAddresses[i];
+        NvU64 offset = pAddresses[i];
+        NvU64 encodedAddress;
+        NvU64 encodedEnd;
+
+        if ((offset >= dmaSize) || (pageSize > dmaSize - offset) ||
+            !portSafeAddU64(dmaBaseAddress, offset, &encodedAddress) ||
+            !portSafeAddU64(encodedAddress, pageSize - 1, &encodedEnd))
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "BAR1 P2P address outside DMA window: offset=0x%llx "
+                      "pageSize=0x%llx base=0x%llx size=0x%llx\n",
+                      offset, pageSize, dmaBaseAddress, dmaSize);
+            return NV_ERR_INVALID_ADDRESS;
+        }
+        pAddresses[i] = encodedAddress;
     }
+
+    return NV_OK;
+}
+
+// Dynamic windows use allocation-relative offsets from logical byte zero.
+// The descriptor includes any allocator page prefix, and dynBar1DmaBase already
+// includes that prefix's pageOffset.  No FB physical address or calibration
+// delta may be added here.
+static NV_STATUS
+_nvGpuOpsEncodeDynBar1P2PAddrs
+(
+    NvU64 *pAddresses,
+    NvU64  dmaBaseAddress,
+    NvU64  dmaSize,
+    NvU64  offset,
+    NvU64  size,
+    NvU64  pageSize,
+    NvU64  count
+)
+{
+    NvU64 i;
+    NvU64 currentOffset;
+
+    if ((pAddresses == NULL) || (pageSize == 0) || (size == 0))
+        return NV_ERR_INVALID_ARGUMENT;
+    if ((offset >= dmaSize) || (size > dmaSize - offset) ||
+        (count > size / pageSize))
+        return NV_ERR_INVALID_LIMIT;
+
+    currentOffset = offset;
+    for (i = 0; i < count; i++)
+    {
+        if ((currentOffset >= dmaSize) || (pageSize > dmaSize - currentOffset))
+            return NV_ERR_INVALID_ADDRESS;
+        pAddresses[i] = currentOffset;
+        if ((i + 1) < count)
+        {
+            if (currentOffset > NV_U64_MAX - pageSize)
+                return NV_ERR_INVALID_ADDRESS;
+            currentOffset += pageSize;
+        }
+    }
+
+    return _nvGpuOpsEncodeBar1P2PAddrs(pAddresses, dmaBaseAddress,
+                                       dmaSize, pageSize, count);
 }
 
 static
@@ -4050,7 +4931,9 @@ nvGpuOpsBuildExternalAllocPtes
     NvBool         isPeerSupported,
     NvBool         isBar1P2PSupported,
     NvU32          peerId,
-    gpuExternalMappingInfo *pGpuExternalMappingInfo
+    gpuExternalMappingInfo *pGpuExternalMappingInfo,
+    RmPhysAddr     dynBar1DmaBase,
+    NvBool         bDynBar1Mapped
 )
 {
     NV_STATUS               status              = NV_OK;
@@ -4113,7 +4996,7 @@ nvGpuOpsBuildExternalAllocPtes
     if (offset >= allocSize)
         return NV_ERR_INVALID_BASE;
 
-    if ((offset + size) > allocSize)
+    if (size > allocSize - offset)
         return NV_ERR_INVALID_LIMIT;
 
     if ((size & (mappingPageSize - 1)) != 0)
@@ -4157,6 +5040,7 @@ nvGpuOpsBuildExternalAllocPtes
         memdescSetPteKindForGpu(pMemDesc, pMappingGpu, oldKind);
 
     aperture = nvGpuOpsGetExternalAllocAperture(session,
+                                                pMappingGpu,
                                                 pMemDesc,
                                                 isIndirectPeerSupported,
                                                 isPeerSupported,
@@ -4177,7 +5061,19 @@ nvGpuOpsBuildExternalAllocPtes
 
     privileged = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_GPU_PRIVILEGED);
 
+    // Preserve the stock default for static/no-key mappings.  A dynamic window
+    // contains only memdescGetSize() bytes, so its default is the remaining
+    // requested allocation, never alignment padding beyond that window.
     mappingSize = size ? size : allocSize;
+    if (bDynBar1Mapped)
+    {
+        if (offset >= memdescGetSize(pMemDesc))
+            return NV_ERR_INVALID_BASE;
+        if (size == 0)
+            mappingSize = memdescGetSize(pMemDesc) - offset;
+        if (mappingSize > memdescGetSize(pMemDesc) - offset)
+            return NV_ERR_INVALID_LIMIT;
+    }
 
     skipPteCount = pLevelFmt->entrySize / sizeof(NvU64);
 
@@ -4259,7 +5155,7 @@ nvGpuOpsBuildExternalAllocPtes
         }
     }
 
-    if (aperture == GMMU_APERTURE_PEER)
+    if ((aperture == GMMU_APERTURE_PEER) && !isBar1P2PSupported)
     {
         nvFieldSet32(&pPteFmt->fldPeerIndex, peerId, pte.v8);
 
@@ -4343,7 +5239,16 @@ nvGpuOpsBuildExternalAllocPtes
     memdescGetPtePhysAddrsForGpu(pMemDesc, pMappingGpu, AT_GPU, offset, mappingPageSize,
                                  pteCount, physicalAddresses);
 
-    if (isBar1P2PSupported)
+    if (bDynBar1Mapped)
+    {
+        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                            _nvGpuOpsEncodeDynBar1P2PAddrs(
+                                physicalAddresses, dynBar1DmaBase,
+                                memdescGetSize(pMemDesc), offset, mappingSize,
+                                mappingPageSize, pteCount),
+                            done);
+    }
+    else if (isBar1P2PSupported)
     {
         OBJGPU *pRemoteGpu = pMemDesc->pGpu;
         NvU64 dmaBaseAddress = 0;
@@ -4369,7 +5274,11 @@ nvGpuOpsBuildExternalAllocPtes
             status = NV_ERR_INVALID_STATE;
             goto done;
         }
-        _nvGpuOpsEncodeBar1P2PAddrs(physicalAddresses, dmaBaseAddress, pteCount);
+        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                            _nvGpuOpsEncodeBar1P2PAddrs(physicalAddresses,
+                                                        dmaBaseAddress, dmaSize,
+                                                        mappingPageSize, pteCount),
+                            done);
     }
     else
     {
@@ -4518,7 +5427,9 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     NvBool      isPeerSupported,
     NvBool      isBar1P2PSupported,
     NvU32       peerId,
-    UvmGpuExternalPhysAddrInfo *pGpuExternalPhysAddrInfo
+    UvmGpuExternalPhysAddrInfo *pGpuExternalPhysAddrInfo,
+    RmPhysAddr  dynBar1DmaBase,
+    NvBool      bDynBar1Mapped
 )
 {
     NV_STATUS               status              = NV_OK;
@@ -4565,7 +5476,7 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     if (offset >= allocSize)
         return NV_ERR_INVALID_BASE;
 
-    if ((offset + size) > allocSize)
+    if (size > allocSize - offset)
         return NV_ERR_INVALID_LIMIT;
 
     if ((size & (mappingPageSize - 1)) != 0)
@@ -4575,6 +5486,7 @@ nvGpuOpsBuildExternalAllocPhysAddrs
         return NV_ERR_INVALID_ARGUMENT;
 
     aperture = nvGpuOpsGetExternalAllocAperture(session,
+                                                pMappingGpu,
                                                 pMemDesc,
                                                 isIndirectPeerSupported,
                                                 isPeerSupported,
@@ -4588,7 +5500,19 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     if (status != NV_OK)
         return status;
 
+    // Preserve the stock default for static/no-key mappings.  A dynamic window
+    // contains only memdescGetSize() bytes, so its default is the remaining
+    // requested allocation, never alignment padding beyond that window.
     mappingSize = size ? size : allocSize;
+    if (bDynBar1Mapped)
+    {
+        if (offset >= memdescGetSize(pMemDesc))
+            return NV_ERR_INVALID_BASE;
+        if (size == 0)
+            mappingSize = memdescGetSize(pMemDesc) - offset;
+        if (mappingSize > memdescGetSize(pMemDesc) - offset)
+            return NV_ERR_INVALID_LIMIT;
+    }
 
     physAddrCount = NV_MIN((pGpuExternalPhysAddrInfo->physAddrBufferSize),
                       (mappingSize / mappingPageSize));
@@ -4596,7 +5520,7 @@ nvGpuOpsBuildExternalAllocPhysAddrs
         return NV_ERR_BUFFER_TOO_SMALL;
 
 
-    if (aperture == GMMU_APERTURE_PEER)
+    if ((aperture == GMMU_APERTURE_PEER) && !isBar1P2PSupported)
     {
         //
         // Any fabric memory descriptors are pre-encoded with the fabric base address
@@ -4677,7 +5601,16 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     memdescGetPhysAddrsForGpu(pMemDesc, pMappingGpu, AT_GPU, offset, mappingPageSize,
                               physAddrCount, physicalAddresses);
 
-    if (isBar1P2PSupported)
+    if (bDynBar1Mapped)
+    {
+        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                            _nvGpuOpsEncodeDynBar1P2PAddrs(
+                                physicalAddresses, dynBar1DmaBase,
+                                memdescGetSize(pMemDesc), offset, mappingSize,
+                                mappingPageSize, physAddrCount),
+                            done);
+    }
+    else if (isBar1P2PSupported)
     {
         OBJGPU *pRemoteGpu = pMemDesc->pGpu;
         NvU64 dmaBaseAddress = 0;
@@ -4703,7 +5636,11 @@ nvGpuOpsBuildExternalAllocPhysAddrs
             status = NV_ERR_INVALID_STATE;
             goto done;
         }
-        _nvGpuOpsEncodeBar1P2PAddrs(physicalAddresses, dmaBaseAddress, physAddrCount);
+        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                            _nvGpuOpsEncodeBar1P2PAddrs(physicalAddresses,
+                                                        dmaBaseAddress, dmaSize,
+                                                        mappingPageSize, physAddrCount),
+                            done);
     }
     else
     {
@@ -4738,6 +5675,8 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
     Memory *pMemory = NULL;
     PMEMORY_DESCRIPTOR pMemDesc = NULL;
     OBJGPU *pMappingGpu = NULL;
+    RmPhysAddr dynBar1DmaBase = 0;
+    NvBool dynBar1Mapped = NV_FALSE;
     NvU32 peerId = 0;
     NvBool isSliSupported = NV_FALSE;
     NvBool isPeerSupported = NV_FALSE;
@@ -4951,6 +5890,41 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         }
     }
 
+    if (isBar1P2PSupported &&
+        !kbusIsStaticBar1Enabled(pAdjustedMemDesc->pGpu,
+                                 GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu)))
+    {
+        NvU64 dynamicAllocSize = memdescGetSize(pAdjustedMemDesc);
+
+        if (!dynBar1P2PIsArmed(pAdjustedMemDesc->pGpu))
+        {
+            status = NV_ERR_NOT_SUPPORTED;
+            goto freeGpaMemdesc;
+        }
+
+        // Reject an invalid subrange before allocating a window or charging
+        // the remote BAR1 budget.  A zero size means the remaining allocation.
+        if ((dynamicAllocSize == 0) || (offset >= dynamicAllocSize) ||
+            (size > dynamicAllocSize - offset))
+        {
+            status = (offset >= dynamicAllocSize) ? NV_ERR_INVALID_BASE :
+                                                    NV_ERR_INVALID_LIMIT;
+            goto freeGpaMemdesc;
+        }
+
+        status = _nvGpuOpsDynBar1GetOrCreate(vaSpace->device->rmSubDevice,
+                                             pMappingGpu,
+                                             pAdjustedMemDesc->pGpu,
+                                             pAdjustedMemDesc,
+                                             hMemory,
+                                             &dynBar1DmaBase);
+        if (status != NV_OK)
+            goto freeGpaMemdesc;
+
+        // IOVA zero is valid; do not use the address as a mode flag.
+        dynBar1Mapped = NV_TRUE;
+    }
+
     if (pGpuExternalMappingInfo != NULL)
     {
         status = nvGpuOpsBuildExternalAllocPtes(pVAS,
@@ -4964,14 +5938,16 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                                                 isPeerSupported,
                                                 isBar1P2PSupported,
                                                 peerId,
-                                                pGpuExternalMappingInfo);
+                                                pGpuExternalMappingInfo,
+                                                dynBar1DmaBase, dynBar1Mapped);
     }
 
     if (pGpuExternalPhysAddrInfo != NULL)
     {
         status = nvGpuOpsBuildExternalAllocPhysAddrs(pVAS, vaSpace->device->session, pMappingGpu, pAdjustedMemDesc,
                                                      pMemory, offset, size, isIndirectPeerSupported, isPeerSupported,
-                                                     isBar1P2PSupported, peerId, pGpuExternalPhysAddrInfo);
+                                                     isBar1P2PSupported, peerId, pGpuExternalPhysAddrInfo,
+                                                     dynBar1DmaBase, dynBar1Mapped);
     }
 
 freeGpaMemdesc:
@@ -8192,6 +9168,7 @@ static NV_STATUS nvGpuOpsFillGpuMemoryInfo(PMEMORY_DESCRIPTOR pMemDesc,
     if (pGpuMemoryInfo->contig)
     {
         GMMU_APERTURE aperture = nvGpuOpsGetExternalAllocAperture(NULL,
+                                                                  pMappingGpu,
                                                                   pMemDesc,
                                                                   NV_FALSE,
                                                                   NV_FALSE,
@@ -9421,9 +10398,9 @@ NV_STATUS nvGpuOpsGetNvlinkInfo(struct gpuDevice *device, gpuNvlinkInfo *nvlinkI
 }
 
 //
-// Do not acquire the GPU locks as all nvGpuOpsFreeDupedHandle() does is
-// call pRmApi->Free(pRmApi, ) that drops the GPU locks if acquired (and
-// re-acquires it later).
+// Keep the outer lock set at zero GPU locks, as required by the stock free
+// path.  The dynamic-window helper may take only the remote GPU lock for BAR1
+// teardown; it never substitutes the all-GPU lock set used by map creation.
 //
 NV_STATUS nvGpuOpsFreeDupedHandle(struct gpuDevice *device,
                                   NvHandle hPhysHandle)
@@ -9437,6 +10414,7 @@ NV_STATUS nvGpuOpsFreeDupedHandle(struct gpuDevice *device,
     RsClient *pClient;
     Subdevice *pSubdevice;
     NvHandle hClient;
+    NvBool bFreeHandle = NV_TRUE;
 
     if (!device)
         return NV_ERR_INVALID_ARGUMENT;
@@ -9449,6 +10427,16 @@ NV_STATUS nvGpuOpsFreeDupedHandle(struct gpuDevice *device,
     {
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
         return status;
+    }
+
+    // Release the dynamic window before freeing the duped allocation.  If
+    // unmap fails, keep the handle alive so its backing memory cannot be
+    // freed underneath a live BAR1 mapping.
+    status = _nvGpuOpsDynBar1Destroy(device->rmSubDevice, hPhysHandle);
+    if (status != NV_OK)
+    {
+        bFreeHandle = NV_FALSE;
+        goto out;
     }
 
     status = subdeviceGetByHandle(pClient, device->subhandle, &pSubdevice);
@@ -9476,7 +10464,8 @@ NV_STATUS nvGpuOpsFreeDupedHandle(struct gpuDevice *device,
     _disablePeerAccess(device, memdescGetAddressSpace(pMemory->pMemDesc));
 
 out:
-    pRmApi->Free(pRmApi, device->session->handle, hPhysHandle);
+    if (bFreeHandle)
+        pRmApi->Free(pRmApi, device->session->handle, hPhysHandle);
     _nvGpuOpsLocksRelease(&acquiredLocks);
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
     return status;
@@ -11196,7 +12185,7 @@ NV_STATUS nvGpuOpsGetChannelResourcePtes(struct gpuAddressSpace *vaSpace,
 
     status = nvGpuOpsBuildExternalAllocPtes(pVAS, vaSpace->device->session, pMappingGpu, pMemDesc, NULL,
                                             offset, size, NV_FALSE, NV_FALSE,
-                                            NV_FALSE, 0, pGpuExternalMappingInfo);
+                                            NV_FALSE, 0, pGpuExternalMappingInfo, 0, NV_FALSE);
 
     _nvGpuOpsLocksRelease(&acquiredLocks);
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);

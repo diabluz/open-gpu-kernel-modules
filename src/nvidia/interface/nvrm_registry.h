@@ -1191,6 +1191,33 @@
 
 //
 // Type: DWORD
+// DynBar1P2P (Method 3) switch. Opt-in per GPU only: 1 arms the dynamic
+// route, while an absent or zero key preserves the existing static path.
+// A GPU of the pair failing a precondition of the route (route not armed,
+// static BAR1 active, BAR1 smaller than VRAM unless explicitly allowed,
+// window debug knobs set; kbusIsPcieBar1P2PMappingSupported_GH100) means
+// the pair is cleanly rejected at the BAR1 qualification gate (callers fall
+// back to relay/shm). Pairs that stock supports keep the stock path. It
+// deliberately does NOT restore a PROPRIETARY mailbox fallback on armed GPUs:
+// on hosts with BAR1<FB GeForce cards the mailbox path is a known-bad state.
+//
+#define NV_REG_STR_RM_DYN_BAR1_P2P_ENABLE                   "RMDynBar1P2PEnable"
+
+//
+// Type: DWORD
+// Peer I/O memory over BAR1 (opt-in, per GPU, read on the GPU that registers).
+// 1 lets this GPU register a range inside another GPU's BAR1 as I/O memory
+// (cudaHostRegister with cudaHostRegisterIoMemory on a CPU mapping of the
+// other GPU's VRAM, for example from Vulkan), so it reaches that GPU's memory
+// without CUDA peer access: also between GPUs of different architectures,
+// which CUDA never pairs. Unset or any other value keeps the stock check in
+// osCheckGpuBarsOverlapAddrRange(), which refuses such ranges because
+// full-duplex P2P over BAR1 can deadlock: move data one way at a time.
+//
+#define NV_REG_STR_RM_PEER_IO_MEM_BAR1                      "RMPeerIoMemBar1"
+
+//
+// Type: DWORD
 // Enables/Disables the WAR for bug 1630288 where we disable 3rd-party peer mappings
 // Disabled by default
 //

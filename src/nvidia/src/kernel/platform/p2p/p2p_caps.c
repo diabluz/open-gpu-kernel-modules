@@ -25,6 +25,7 @@
 #include "gpu_mgr/gpu_mgr.h"
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 #include "kernel/gpu/nvlink/kernel_nvlink.h"
+#include "p3_probe.h"
 #include "kernel/gpu/bif/kernel_bif.h"
 #include "gpu/subdevice/subdevice.h"
 #include "gpu/gpu.h"
@@ -66,6 +67,117 @@ areGpusP2PCompatible(OBJGPU *pGpu0, OBJGPU *pGpu1)
     }
 
     return NV_TRUE;
+}
+
+/**
+ * @brief Determines if all GPUs can use the proprietary PCIe P2P protocol
+ *
+ * Static BAR1 P2P does not exchange the architecture-specific mailbox
+ * protocol, so this compatibility check must only gate the proprietary PCIe
+ * fallback.
+ */
+static NvBool
+areAllGpusP2PCompatible(NvU32 gpuMask)
+{
+    NvU32 gpuInstance = 0;
+    OBJGPU *pGpu;
+    OBJGPU *pFirstGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance);
+
+    if (pFirstGpu == NULL)
+    {
+        return NV_FALSE;
+    }
+
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        if (!areGpusP2PCompatible(pFirstGpu, pGpu))
+        {
+            return NV_FALSE;
+        }
+    }
+
+    return NV_TRUE;
+}
+
+/**
+ * @brief Determines if every GPU can use the PCIe mailbox transport
+ *
+ * The test is pcieP2PType != BAR1 on every GPU: only then does RM reserve
+ * the write mailbox area in BAR1.
+ *
+ * 3080-20g: with pcieP2PType == BAR1 (the default on GPUs with the dynamic
+ * BAR1 route armed, kernel_bif.c) RM allocates no write mailbox in BAR1
+ * (_kbusRequiresP2PMailboxBar1_GM107), so the proprietary PCIe fallback has
+ * no transport and its first mapping fails (kbusSetupMailboxAccess_GM200).
+ * That fallback is reached whenever BAR1 P2P is not qualified, e.g.
+ * RMDynBar1P2PEnable=0, static BAR1 active, BAR1 smaller than FB, or a pair
+ * with one unarmed GPU (kbusIsPcieBar1P2PMappingSupported_GH100). Report no
+ * P2P instead.
+ */
+static NvBool
+areAllGpusMailboxCapable(NvU32 gpuMask)
+{
+    NvU32 gpuInstance = 0;
+    OBJGPU *pGpu;
+
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
+
+        if ((pKernelBif == NULL) ||
+            (pKernelBif->pcieP2PType == NV_REG_STR_RM_PCIEP2P_TYPE_BAR1))
+        {
+            return NV_FALSE;
+        }
+    }
+
+    return NV_TRUE;
+}
+
+// 3080-20g: is the dynamic BAR1 P2P route armed on any GPU in the mask?
+static NvBool
+isAnyGpuDynBar1P2PArmed(NvU32 gpuMask)
+{
+    NvU32 gpuInstance = 0;
+    OBJGPU *pGpu;
+
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        if (dynBar1P2PIsArmed(pGpu))
+        {
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
+}
+
+//
+// Hard platform restrictions which must not be bypassed by retrying BAR1 with
+// fresh capability statuses.  This is used only for the dynamic route; the
+// existing no-key capability path is left unchanged.
+//
+static NvBool
+_p2pCapsHasHardPlatformRestriction(NvU32 gpuMask)
+{
+    NvU32 gpuInstance = 0;
+    OBJGPU *pGpu;
+    OBJCL *pCl = SYS_GET_CL(SYS_GET_INSTANCE());
+
+    if (!pCl->ChipsetInitialized)
+    {
+        return NV_TRUE;
+    }
+
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        if (IS_VIRTUAL(pGpu) || gpuIsSelfHosted(pGpu))
+        {
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
 }
 
 NV_STATUS
@@ -351,6 +463,9 @@ _kp2pCapsCheckStatusOverridesForPcie
         pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
         if (pKernelBif->p2pOverride != BIF_P2P_NOT_OVERRIDEN)
         {
+            P3_PROBE(P3_TAG_PEERQ,
+                     "caps override hit: GPU%u p2pOverride=0x%x",
+                     gpuGetInstance(pGpu), pKernelBif->p2pOverride);
             switch(DRF_VAL(_REG_STR, _CL_FORCE_P2P, _READ, pKernelBif->p2pOverride))
             {
                 case NV_REG_STR_CL_FORCE_P2P_READ_DISABLE:
@@ -395,6 +510,92 @@ _kp2pCapsCheckStatusOverridesForPcie
     return NV_FALSE;
 }
 
+//
+// Is the GPU's root port one of the Intel root ports of stock's I/O hub check
+// (the PCIe walk below)? X58/5520 IOH, Sandy Bridge-EP, Ivy Bridge-EP/EX,
+// Haswell-EP/EX, Broadwell-EP/EX. From Sandy Bridge-EP on, each CPU socket is
+// one I/O hub, with all its root ports on one bus. 3080-20g: moved here from
+// the walk, unchanged, to share it with the dynamic BAR1 route.
+//
+static NvBool
+_p2pIsIntelIohRootPort(OBJGPU *pGpu)
+{
+    NvU16 deviceID;
+
+    if (!pGpu->gpuClData.rootPort.addr.valid ||
+        (pGpu->gpuClData.rootPort.VendorID != PCI_VENDOR_ID_INTEL))
+    {
+        return NV_FALSE;
+    }
+
+    deviceID = pGpu->gpuClData.rootPort.DeviceID;
+
+    return (((deviceID >= DEVICE_ID_INTEL_3408_ROOT_PORT) &&
+             (deviceID <= DEVICE_ID_INTEL_3411_ROOT_PORT)) ||
+            ((deviceID >= DEVICE_ID_INTEL_3C02_ROOT_PORT) &&
+             (deviceID <= DEVICE_ID_INTEL_3C0B_ROOT_PORT)) ||
+            ((deviceID >= DEVICE_ID_INTEL_0E02_ROOT_PORT) &&
+             (deviceID <= DEVICE_ID_INTEL_0E0B_ROOT_PORT)) ||
+            ((deviceID >= DEVICE_ID_INTEL_2F01_ROOT_PORT) &&
+             (deviceID <= DEVICE_ID_INTEL_2F0B_ROOT_PORT)) ||
+            ((deviceID >= DEVICE_ID_INTEL_6F01_ROOT_PORT) &&
+             (deviceID <= DEVICE_ID_INTEL_6F0B_ROOT_PORT)) ||
+            (deviceID == DEVICE_ID_INTEL_3420_ROOT_PORT) ||
+            (deviceID == DEVICE_ID_INTEL_3421_ROOT_PORT));
+}
+
+//
+// 3080-20g: do two GPUs of the mask sit under such root ports of two different
+// I/O hubs (root ports on different buses)? The test of stock's PCIe walk,
+// which the forced ForceP2P default of armed GPUs (kernel_bif.c) skips. Sets
+// the two GPUs when it is true.
+//
+static NvBool
+_p2pIsAcrossIntelIoh(NvU32 gpuMask, OBJGPU **ppGpu0, OBJGPU **ppGpu1)
+{
+    NvU32   gpuInstance = 0;
+    OBJGPU *pGpu;
+    OBJGPU *pRefGpu = NULL;
+
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        if (!_p2pIsIntelIohRootPort(pGpu))
+            continue;
+
+        if (pRefGpu == NULL)
+        {
+            pRefGpu = pGpu;
+        }
+        else if ((pRefGpu->gpuClData.rootPort.addr.domain != pGpu->gpuClData.rootPort.addr.domain) ||
+                 (pRefGpu->gpuClData.rootPort.addr.bus != pGpu->gpuClData.rootPort.addr.bus))
+        {
+            *ppGpu0 = pRefGpu;
+            *ppGpu1 = pGpu;
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
+}
+
+// 3080-20g: is the ForceP2P registry key set for a GPU of the mask (by the
+// user, as opposed to the forced default of armed GPUs)?
+static NvBool
+_p2pIsForceP2PRegkeySet(NvU32 gpuMask)
+{
+    NvU32   gpuInstance = 0;
+    NvU32   data32;
+    OBJGPU *pGpu;
+
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        if (osReadRegistryDword(pGpu, NV_REG_STR_CL_FORCE_P2P, &data32) == NV_OK)
+            return NV_TRUE;
+    }
+
+    return NV_FALSE;
+}
+
 /**
  * @brief Check GPU Pcie mailbox P2P capability
  *
@@ -425,7 +626,6 @@ _kp2pCapsGetStatusOverPcie
     NvU8 iohBus_ref = 0xFF;
     NvU8 pciSwitchBus = 0, pciSwitchBus_ref = 0xFF;
     NvBool bCommonPciSwitchFound = NV_TRUE;
-    NvU16 deviceID;
     NvU8 gpuP2PReadCapsStatus = NV0000_P2P_CAPS_STATUS_OK;
     NvU8 gpuP2PWriteCapsStatus = NV0000_P2P_CAPS_STATUS_OK;
     NvU32 lockedGpuMask = 0;
@@ -454,6 +654,9 @@ _kp2pCapsGetStatusOverPcie
     if (_kp2pCapsCheckStatusOverridesForPcie(gpuMask, pP2PWriteCapStatus,
                                             pP2PReadCapStatus, &unused))
     {
+        P3_PROBE(P3_TAG_PEERQ,
+                 "PCIe walk SKIPPED by override: W=0x%x R=0x%x",
+                 *pP2PWriteCapStatus, *pP2PReadCapStatus);
         return NV_OK;
     }
 
@@ -513,36 +716,19 @@ _kp2pCapsGetStatusOverPcie
         // complement the table-driven chipset validation check below
         // with an IOH-specific topology check.
         //
-        if (pGpu->gpuClData.rootPort.addr.valid &&
-            (pGpu->gpuClData.rootPort.VendorID == PCI_VENDOR_ID_INTEL))
+        if (_p2pIsIntelIohRootPort(pGpu))
         {
-            deviceID = pGpu->gpuClData.rootPort.DeviceID;
-
-            if (((deviceID >= DEVICE_ID_INTEL_3408_ROOT_PORT) &&
-                 (deviceID <= DEVICE_ID_INTEL_3411_ROOT_PORT)) ||
-                ((deviceID >= DEVICE_ID_INTEL_3C02_ROOT_PORT) &&
-                 (deviceID <= DEVICE_ID_INTEL_3C0B_ROOT_PORT)) ||
-                ((deviceID >= DEVICE_ID_INTEL_0E02_ROOT_PORT) &&
-                 (deviceID <= DEVICE_ID_INTEL_0E0B_ROOT_PORT)) ||
-                ((deviceID >= DEVICE_ID_INTEL_2F01_ROOT_PORT) &&
-                 (deviceID <= DEVICE_ID_INTEL_2F0B_ROOT_PORT)) ||
-                ((deviceID >= DEVICE_ID_INTEL_6F01_ROOT_PORT) &&
-                 (deviceID <= DEVICE_ID_INTEL_6F0B_ROOT_PORT)) ||
-                (deviceID == DEVICE_ID_INTEL_3420_ROOT_PORT) ||
-                 (deviceID == DEVICE_ID_INTEL_3421_ROOT_PORT))
+            if (iohDomain_ref == 0xFFFFFFFF)
             {
-                if (iohDomain_ref == 0xFFFFFFFF)
-                {
-                    iohDomain_ref = pGpu->gpuClData.rootPort.addr.domain;
-                    iohBus_ref = pGpu->gpuClData.rootPort.addr.bus;
-                }
-                else if ((iohDomain_ref != pGpu->gpuClData.rootPort.addr.domain) ||
-                         (iohBus_ref != pGpu->gpuClData.rootPort.addr.bus))
-                {
-                    *pP2PReadCapStatus = NV0000_P2P_CAPS_STATUS_IOH_TOPOLOGY_NOT_SUPPORTED;
-                    *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_IOH_TOPOLOGY_NOT_SUPPORTED;
-                    goto done;
-                }
+                iohDomain_ref = pGpu->gpuClData.rootPort.addr.domain;
+                iohBus_ref = pGpu->gpuClData.rootPort.addr.bus;
+            }
+            else if ((iohDomain_ref != pGpu->gpuClData.rootPort.addr.domain) ||
+                     (iohBus_ref != pGpu->gpuClData.rootPort.addr.bus))
+            {
+                *pP2PReadCapStatus = NV0000_P2P_CAPS_STATUS_IOH_TOPOLOGY_NOT_SUPPORTED;
+                *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_IOH_TOPOLOGY_NOT_SUPPORTED;
+                goto done;
             }
         }
 
@@ -684,6 +870,11 @@ done:
     {
        NV_ASSERT_OK(gpumgrStorePcieP2PCapsCache(gpuMask, *pP2PWriteCapStatus, *pP2PReadCapStatus));
     }
+
+    P3_PROBE(P3_TAG_PEERQ,
+             "PCIe walk done: status=0x%x W=0x%x R=0x%x switch=%d",
+             status, *pP2PWriteCapStatus, *pP2PReadCapStatus,
+             (NvU32)bCommonPciSwitchFound);
     return status;
 }
 
@@ -722,6 +913,10 @@ _p2pCapsGetHostSystemStatusOverPcieBar1
         NV_PRINTF(LEVEL_INFO, "Unrecognized CPU. Read Cap is disabled\n");
     }
 
+    P3_PROBE(P3_TAG_PEERQ,
+             "hostsys BAR1: switch=%d cpuType=0x%x W=0x%x R=0x%x",
+             (NvU32)bCommonPciSwitchFound, pSys->cpuInfo.type,
+             *pP2PWriteCapStatus, *pP2PReadCapStatus);
     return NV_OK;
 }
 
@@ -775,12 +970,29 @@ _kp2pCapsGetStatusOverPcieBar1
     NvU8 readCapStatus = *pP2PReadCapStatus;
     NvU8 atomicsCapStatus = *pP2PAtomicsCapStatus;
 
-    if (((pKernelBif->forceP2PType != NV_REG_STR_RM_FORCE_P2P_TYPE_DEFAULT) &&
-         (pKernelBif->forceP2PType != NV_REG_STR_RM_FORCE_P2P_TYPE_PCIEP2P))
-        ||
-        ((pKernelBif->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_BAR1) &&
-         (pKernelBif->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_AUTO)))
+    if (isAnyGpuDynBar1P2PArmed(gpuMask) &&
+        _p2pCapsHasHardPlatformRestriction(gpuMask))
     {
+        *pP2PReadCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+        *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+        *pP2PAtomicsCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    // With no dynamic endpoint, retain the existing first-GPU gate.  For a
+    // dynamic/mixed pair, the HAL checks both endpoints: the first GPU may be
+    // an unarmed static peer whose default mailbox selection must not hide an
+    // armed peer's BAR1 route.
+    if (!isAnyGpuDynBar1P2PArmed(gpuMask) &&
+        (((pKernelBif->forceP2PType != NV_REG_STR_RM_FORCE_P2P_TYPE_DEFAULT) &&
+          (pKernelBif->forceP2PType != NV_REG_STR_RM_FORCE_P2P_TYPE_PCIEP2P))
+         ||
+         ((pKernelBif->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_BAR1) &&
+          (pKernelBif->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_AUTO))))
+    {
+        P3_PROBE(P3_TAG_PEERQ,
+                 "BAR1 gate1 fail: forceP2PType=0x%x pcieP2PType=0x%x",
+                 pKernelBif->forceP2PType, pKernelBif->pcieP2PType);
         return NV_ERR_NOT_SUPPORTED;
     }
 
@@ -795,6 +1007,9 @@ _kp2pCapsGetStatusOverPcieBar1
         if (!kbusIsPcieBar1P2PMappingSupported_HAL(pFirstGpu, GPU_GET_KERNEL_BUS(pFirstGpu),
                                                    pGpuPeer, GPU_GET_KERNEL_BUS(pGpuPeer)))
         {
+            P3_PROBE(P3_TAG_PEERQ,
+                     "BAR1 gate2 fail: GPU%u->GPU%u HAL unsupported",
+                     gpuGetInstance(pFirstGpu), gpuGetInstance(pGpuPeer));
             return NV_ERR_NOT_SUPPORTED;
         }
     }
@@ -804,6 +1019,9 @@ _kp2pCapsGetStatusOverPcieBar1
                                              pP2PReadCapStatus,
                                              pP2PAtomicsCapStatus))
     {
+        P3_PROBE(P3_TAG_PEERQ,
+                 "BAR1 override accepted: W=0x%x R=0x%x",
+                 *pP2PWriteCapStatus, *pP2PReadCapStatus);
         return NV_OK;
     }
 
@@ -820,8 +1038,14 @@ _kp2pCapsGetStatusOverPcieBar1
         (*pP2PWriteCapStatus != NV0000_P2P_CAPS_STATUS_OK))
     {
         // return not supported if it does not support both operations
+        P3_PROBE(P3_TAG_PEERQ,
+                 "BAR1 caps fail: W=0x%x R=0x%x",
+                 *pP2PWriteCapStatus, *pP2PReadCapStatus);
         return NV_ERR_NOT_SUPPORTED;
     }
+
+    P3_PROBE(P3_TAG_PEERQ, "BAR1 caps OK: W=0x%x R=0x%x",
+             *pP2PWriteCapStatus, *pP2PReadCapStatus);
 
     // If p2p traffic is supported, check the PCIe topology for atomics capability
     _p2pCapsGetPcieToplogySupportForBar1Atomics(gpuMask, &atomicsCapStatus);
@@ -956,37 +1180,133 @@ p2pGetCapsStatus
     }
 
     //
-    // Check PCIE P2P connectivity.
+    // Without an armed GPU (kernel_bif.c), retain the mailbox worktree's
+    // existing PCIe block: BAR1 is only tried when the PCIe walk allowed read
+    // or write, and starts from the walk's status.
     //
-    // We can control P2P connectivity for PCI-E peers using regkeys, hence
-    // if either read or write is supported, return success. See
-    // _kp2pCapsCheckStatusOverridesForPcie for details.
-    //
-    if (_kp2pCapsGetStatusOverPcie(gpuMask, pP2PWriteCapStatus,
-                                  pP2PReadCapStatus, &bCommonSwitchFound) == NV_OK)
+    if (!isAnyGpuDynBar1P2PArmed(gpuMask))
     {
-        if ((*pP2PWriteCapStatus == NV0000_P2P_CAPS_STATUS_OK) ||
-            (*pP2PReadCapStatus == NV0000_P2P_CAPS_STATUS_OK))
+        //
+        // Check PCIE P2P connectivity.
+        //
+        // We can control P2P connectivity for PCI-E peers using regkeys, hence
+        // if either read or write is supported, return success. See
+        // _kp2pCapsCheckStatusOverridesForPcie for details.
+        //
+        if (_kp2pCapsGetStatusOverPcie(gpuMask, pP2PWriteCapStatus,
+                                      pP2PReadCapStatus, &bCommonSwitchFound) == NV_OK)
         {
-            NvU8 bar1P2PWriteCapStatus = *pP2PWriteCapStatus;
-            NvU8 bar1P2PReadCapStatus = *pP2PReadCapStatus;
-            NvU8 bar1P2PAtomicsCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
-
-            *pConnectivity = P2P_CONNECTIVITY_PCIE_PROPRIETARY;
-
-            if (_kp2pCapsGetStatusOverPcieBar1(gpuMask, &bar1P2PWriteCapStatus,
-                    &bar1P2PReadCapStatus, &bar1P2PAtomicsCapStatus, bCommonSwitchFound) == NV_OK)
+            if ((*pP2PWriteCapStatus == NV0000_P2P_CAPS_STATUS_OK) ||
+                (*pP2PReadCapStatus == NV0000_P2P_CAPS_STATUS_OK))
             {
-                *pP2PWriteCapStatus = bar1P2PWriteCapStatus;
-                *pP2PReadCapStatus = bar1P2PReadCapStatus;
-                *pP2PAtomicsCapStatus = bar1P2PAtomicsCapStatus;
-                *pConnectivity = P2P_CONNECTIVITY_PCIE_BAR1;
-            }
+                NvU8 bar1P2PWriteCapStatus = *pP2PWriteCapStatus;
+                NvU8 bar1P2PReadCapStatus = *pP2PReadCapStatus;
+                NvU8 bar1P2PAtomicsCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
 
+                *pConnectivity = P2P_CONNECTIVITY_PCIE_PROPRIETARY;
+
+                if (_kp2pCapsGetStatusOverPcieBar1(gpuMask, &bar1P2PWriteCapStatus,
+                        &bar1P2PReadCapStatus, &bar1P2PAtomicsCapStatus, bCommonSwitchFound) == NV_OK)
+                {
+                    *pP2PWriteCapStatus = bar1P2PWriteCapStatus;
+                    *pP2PReadCapStatus = bar1P2PReadCapStatus;
+                    *pP2PAtomicsCapStatus = bar1P2PAtomicsCapStatus;
+                    *pConnectivity = P2P_CONNECTIVITY_PCIE_BAR1;
+                }
+
+                return NV_OK;
+            }
+        }
+
+        return NV_OK;
+    }
+
+    //
+    // 3080-20g: GPUs on two Intel I/O hubs, that is two CPU sockets of the
+    // Sandy Bridge-EP to Broadwell-EP/EX generations. Stock refuses such a
+    // pair in the PCIe walk (IOH_TOPOLOGY_NOT_SUPPORTED, TNS in nvidia-smi
+    // topo -p2p); the forced ForceP2P default of armed GPUs (kernel_bif.c)
+    // skips that check, and the route then offered P2P across the link
+    // between the CPUs, which in an outside report (four Xeon E7-8890 v4,
+    // RTX 2080 Ti on PCIe 3.0 x16 root ports) ran at 0.23 GB/s for peer
+    // writes and 1.3 GB/s for peer reads, far slower than copies staged
+    // through host memory. Keep stock's refusal. A ForceP2P registry key set
+    // by the user still overrides it, as in stock.
+    //
+    {
+        OBJGPU *pIohGpu0 = NULL;
+        OBJGPU *pIohGpu1 = NULL;
+
+        if (_p2pIsAcrossIntelIoh(gpuMask, &pIohGpu0, &pIohGpu1) &&
+            !_p2pIsForceP2PRegkeySet(gpuMask))
+        {
+            *pP2PReadCapStatus  = NV0000_P2P_CAPS_STATUS_IOH_TOPOLOGY_NOT_SUPPORTED;
+            *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_IOH_TOPOLOGY_NOT_SUPPORTED;
+            dynBar1P2PLogRefusal(pIohGpu0,
+                                 "peer on another Intel CPU socket (I/O hub), refused as in stock: "
+                                 "P2P across the CPU link is slower than copies through host memory; "
+                                 "ForceP2P overrides",
+                                 gpuGetInstance(pIohGpu0), gpuGetInstance(pIohGpu1));
+            P3_PROBE(P3_TAG_PEERQ, "IOH split: GPU%u <-> GPU%u, TNS",
+                     gpuGetInstance(pIohGpu0), gpuGetInstance(pIohGpu1));
             return NV_OK;
         }
     }
 
+    //
+    // Check PCIe topology and proprietary P2P capabilities first to retain
+    // its common-switch result. BAR1 is a separate transport, so check it
+    // with fresh status even when proprietary compatibility failed.
+    //
+    if (_kp2pCapsGetStatusOverPcie(gpuMask, pP2PWriteCapStatus,
+                                  pP2PReadCapStatus, &bCommonSwitchFound) == NV_OK)
+    {
+        NvU8 bar1P2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_OK;
+        NvU8 bar1P2PReadCapStatus = NV0000_P2P_CAPS_STATUS_OK;
+        NvU8 bar1P2PAtomicsCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+
+        if (_kp2pCapsGetStatusOverPcieBar1(gpuMask, &bar1P2PWriteCapStatus,
+                &bar1P2PReadCapStatus, &bar1P2PAtomicsCapStatus,
+                bCommonSwitchFound) == NV_OK)
+        {
+            *pP2PWriteCapStatus = bar1P2PWriteCapStatus;
+            *pP2PReadCapStatus = bar1P2PReadCapStatus;
+            *pP2PAtomicsCapStatus = bar1P2PAtomicsCapStatus;
+            *pConnectivity = P2P_CONNECTIVITY_PCIE_BAR1;
+            P3_PROBE(P3_TAG_PEERQ,
+                     "connectivity=PCIE_BAR1 (switch=%d)",
+                     (NvU32)bCommonSwitchFound);
+            return NV_OK;
+        }
+
+        P3_PROBE(P3_TAG_PEERQ,
+                 "BAR1 sub-check failed: W=0x%x R=0x%x switch=%d",
+                 bar1P2PWriteCapStatus, bar1P2PReadCapStatus,
+                 (NvU32)bCommonSwitchFound);
+
+        // BAR1 is the only architecture-independent PCIe transport here, and
+        // the mailbox fallback needs a mailbox area on every GPU.
+        if (!areAllGpusP2PCompatible(gpuMask) || !areAllGpusMailboxCapable(gpuMask))
+        {
+            *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+            *pP2PReadCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+            *pP2PAtomicsCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+            return NV_OK;
+        }
+
+        if ((*pP2PWriteCapStatus == NV0000_P2P_CAPS_STATUS_OK) ||
+            (*pP2PReadCapStatus == NV0000_P2P_CAPS_STATUS_OK))
+        {
+            *pConnectivity = P2P_CONNECTIVITY_PCIE_PROPRIETARY;
+            P3_PROBE(P3_TAG_PEERQ,
+                     "connectivity=PCIE_PROPRIETARY (mailbox!) W=0x%x R=0x%x",
+                     *pP2PWriteCapStatus, *pP2PReadCapStatus);
+            return NV_OK;
+        }
+    }
+
+    P3_PROBE(P3_TAG_PEERQ, "connectivity=none/unsupported (%d)",
+             (NvU32)*pConnectivity);
     return NV_OK;
 }
 

@@ -57,6 +57,7 @@
 #include "ctrl/ctrl2080/ctrl2080fla.h" // NV2080_CTRL_CMD_FLA_SETUP_INSTANCE_MEM_BLOCK
 
 #include "nvrm_registry.h"
+#include "p3_probe.h"
 
  // Defines for P2P
 #define HOPPER_MAX_WRITE_MAILBOX_ADDR(pGpu)                                         \
@@ -1556,6 +1557,109 @@ kbusUnmapCoherentCpuMapping_GH100
     return;
 }
 
+//
+// Explicit registry selections which exclude BAR1.  An unarmed peer's default
+// mailbox selection is allowed in a mixed static/dynamic pair; an explicit
+// mailbox selection is not silently overridden.
+//
+static NvBool
+_kbusBar1P2PTypeExcluded(OBJGPU *pGpu, KernelBif *pKernelBif)
+{
+    NvU32 data32;
+
+    if ((pKernelBif->forceP2PType != NV_REG_STR_RM_FORCE_P2P_TYPE_DEFAULT) &&
+        (pKernelBif->forceP2PType != NV_REG_STR_RM_FORCE_P2P_TYPE_PCIEP2P))
+    {
+        return NV_TRUE;
+    }
+
+    // Mailbox allocation is keyed off pcieP2PType != BAR1.  Do not let an
+    // armed AUTO endpoint take the dynamic route while allocating a mailbox.
+    if (dynBar1P2PIsArmed(pGpu) &&
+        (pKernelBif->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_BAR1))
+    {
+        return NV_TRUE;
+    }
+
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_PCIEP2P_TYPE, &data32) == NV_OK)
+    {
+        return (data32 != NV_REG_STR_RM_PCIEP2P_TYPE_BAR1) &&
+               (data32 != NV_REG_STR_RM_PCIEP2P_TYPE_AUTO);
+    }
+
+    return NV_FALSE;
+}
+
+//
+// 3080-20g: why one GPU of a pair cannot use the dynamic BAR1 P2P route, or
+// NULL if it can.
+//
+static const char *
+_kbusDynBar1P2PRefusalReason
+(
+    OBJGPU    *pGpu,
+    KernelBus *pKernelBus
+)
+{
+    extern unsigned long long nv_dynbar1_calib;
+    extern unsigned long long nv_dynbar1_delta;
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    NvU32 regVal;
+
+    // Dynamic BAR1 is armed only by per-device RMDynBar1P2PEnable=1.
+    if (!dynBar1P2PIsArmed(pGpu))
+    {
+        return "RMDynBar1P2PEnable=1 not set (dynamic route not armed)";
+    }
+
+    // On by default where armed; any explicit value other than 1 turns it off.
+    if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_DYN_BAR1_P2P_ENABLE, &regVal) == NV_OK) &&
+        (regVal != 1))
+    {
+        return "RMDynBar1P2PEnable is set and not 1 (P2P off)";
+    }
+
+    // The static route (whole FB in BAR1) is not the route this series uses.
+    if (kbusIsStaticBar1Enabled(pGpu, pKernelBus))
+    {
+        return "static BAR1 is active (RMForceStaticBar1=0 not set for this card)";
+    }
+
+    if (pMemoryManager == NULL)
+    {
+        return "MemoryManager is missing";
+    }
+
+    // M6 (explicit sub-FB policy relaxation): the stock "BAR1 is smaller
+    // than VRAM" refusal is bypassed here on purpose.  This function is
+    // reached only for GPUs with the dynamic route armed by
+    // RMDynBar1P2PEnable=1, and a dynamic peer never maps the whole FB
+    // into BAR1: every duped allocation gets its own BAR1 window and the
+    // per-map checks in _nvGpuOpsDynBar1Create() refuse anything that
+    // cannot fit (mapSize > BAR1 is NV_ERR_INVALID_ARGUMENT, and
+    // _nvGpuOpsDynBar1BudgetReserve() enforces total windows <= BAR1
+    // minus the runtime reserve, leaving the pair usable).  Unarmed GPUs
+    // keep the stock refusal: without the key this path is not reached
+    // and the pair requires static BAR1, which itself requires a BAR1
+    // that covers the FB.
+    if (kbusGetPciBarSize(pKernelBus, 1) < (pMemoryManager->Ram.fbAddrSpaceSizeMb << 20))
+    {
+        NV_PRINTF(LEVEL_INFO,
+                  "DynBar1P2P: BAR1 0x%llx < VRAM on GPU%u accepted for the "
+                  "dynamic route; windows are refused per map past the budget\n",
+                  (unsigned long long)kbusGetPciBarSize(pKernelBus, 1),
+                  gpuGetInstance(pGpu));
+    }
+
+    // _nvGpuOpsDynBar1Create() refuses every window while either is set.
+    if ((nv_dynbar1_calib != 0) || (nv_dynbar1_delta != 0))
+    {
+        return "nv_dynbar1_calib or nv_dynbar1_delta is not 0";
+    }
+
+    return NULL;
+}
+
 /*!
  * @brief check if it can support BAR1 P2P between the specified GPUs
  *        At the point this function is called, the system do not support C2C and
@@ -1579,12 +1683,30 @@ kbusIsPcieBar1P2PMappingSupported_GH100
 {
     NvU32      gpuInst0   = gpuGetInstance(pGpu0);
     NvU32      gpuInst1   = gpuGetInstance(pGpu1);
-    KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu0);
+    KernelBif *pKernelBif0 = GPU_GET_KERNEL_BIF(pGpu0);
+    KernelBif *pKernelBif1 = GPU_GET_KERNEL_BIF(pGpu1);
+    NvBool     bArmed0    = dynBar1P2PIsArmed(pGpu0);
+    NvBool     bArmed1    = dynBar1P2PIsArmed(pGpu1);
 
-    // Only support if available by default, or if forced by regkey.
-    if ((pKernelBif->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_BAR1) &&
-        !pKernelBus0->getProperty(pKernelBus0, PDB_PROP_KBUS_SUPPORT_BAR1_P2P_BY_DEFAULT))
+    if (!bArmed0 && !bArmed1)
     {
+        // Preserve the existing no-key gate exactly.
+        if ((pKernelBif0->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_BAR1) &&
+            !pKernelBus0->getProperty(pKernelBus0, PDB_PROP_KBUS_SUPPORT_BAR1_P2P_BY_DEFAULT))
+        {
+            P3_PROBE(P3_TAG_PEERQ,
+                     "P2PQ gate1 fail: pcieP2PType=0x%x pdbBar1Default=%d",
+                     pKernelBif0->pcieP2PType,
+                     (NvU32)pKernelBus0->getProperty(pKernelBus0, PDB_PROP_KBUS_SUPPORT_BAR1_P2P_BY_DEFAULT));
+            return NV_FALSE;
+        }
+    }
+    else if (_kbusBar1P2PTypeExcluded(pGpu0, pKernelBif0) ||
+             _kbusBar1P2PTypeExcluded(pGpu1, pKernelBif1))
+    {
+        dynBar1P2PLogRefusal(pGpu0,
+                             "RMForceP2PType or RMPcieP2PType excludes BAR1 P2P",
+                             gpuInst0, gpuInst1);
         return NV_FALSE;
     }
 
@@ -1594,12 +1716,7 @@ kbusIsPcieBar1P2PMappingSupported_GH100
         return NV_FALSE;
     }
 
-    // Both of GPUs need to have the static bar1 enabled
-    if (!kbusIsStaticBar1Enabled(pGpu0, pKernelBus0) ||
-        !kbusIsStaticBar1Enabled(pGpu1, pKernelBus1))
-    {
-        return NV_FALSE;
-    }
+    // Dynamic peers map individual allocations; static peers map the full FB.
 
     //
     // RM only supports one type of PCIE P2P protocol, either BAR1 P2P or mailbox P2P, between
@@ -1610,7 +1727,62 @@ kbusIsPcieBar1P2PMappingSupported_GH100
     if ((pKernelBus0->p2pPcie.peerNumberMask[gpuInst1] != 0) ||
         (pKernelBus1->p2pPcie.peerNumberMask[gpuInst0] != 0))
     {
+        P3_PROBE(P3_TAG_PEERQ,
+                 "P2PQ mailbox mask set: GPU%u->%u mask=0x%x, GPU%u->%u mask=0x%x",
+                 gpuInst0, gpuInst1, pKernelBus0->p2pPcie.peerNumberMask[gpuInst1],
+                 gpuInst1, gpuInst0, pKernelBus1->p2pPcie.peerNumberMask[gpuInst0]);
         return NV_FALSE;
+    }
+
+    //
+    // DynBar1P2P (Method 3): each dynamic peer allocation is windowed into
+    // the peer BAR1 at map time and carries its own IOMMU mapping.  Keep the
+    // mailbox branch's static path when neither GPU opted in: our local HAL
+    // dispatch intentionally routes pre-GH100 chips through this body too.
+    // An unarmed peer is accepted only as a static endpoint; this preserves
+    // the Blackwell-static/Ada-dynamic fallback without weakening the key gate.
+    //
+    {
+        OBJGPU     *pGpus[2]  = { pGpu0, pGpu1 };
+        KernelBus  *pBuses[2] = { pKernelBus0, pKernelBus1 };
+        NvU32       i;
+
+        if (!bArmed0 && !bArmed1)
+        {
+            if (kbusIsStaticBar1Enabled(pGpu0, pKernelBus0) &&
+                kbusIsStaticBar1Enabled(pGpu1, pKernelBus1))
+            {
+                P3_PROBE(P3_TAG_PEERQ, "P2PQ static path: GPU%u->GPU%u", gpuInst0, gpuInst1);
+                return NV_TRUE;
+            }
+
+            return NV_FALSE;
+        }
+
+        for (i = 0; i < 2; i++)
+        {
+            if (dynBar1P2PIsArmed(pGpus[i]))
+            {
+                const char *pReason = _kbusDynBar1P2PRefusalReason(pGpus[i], pBuses[i]);
+
+                if (pReason != NULL)
+                {
+                    dynBar1P2PLogRefusal(pGpus[i], pReason, gpuInst0, gpuInst1);
+                    P3_PROBE(P3_TAG_PEERQ, "P2PQ dynbar1 refused: GPU%u: %s",
+                             gpuGetInstance(pGpus[i]), pReason);
+                    return NV_FALSE;
+                }
+            }
+            else if (!kbusIsStaticBar1Enabled(pGpus[i], pBuses[i]))
+            {
+                dynBar1P2PLogRefusal(pGpus[i],
+                                     "dynamic route requires RMDynBar1P2PEnable=1 or static BAR1 on this GPU",
+                                     gpuInst0, gpuInst1);
+                return NV_FALSE;
+            }
+        }
+
+        P3_PROBE(P3_TAG_PEERQ, "P2PQ supported: GPU%u->GPU%u", gpuInst0, gpuInst1);
     }
 
     return NV_TRUE;
@@ -1638,6 +1810,16 @@ _kbusRemoveStaticBar1IOMMUMapping
 
     NV_CHECK_OR_RETURN_VOID(LEVEL_ERROR,
                             vgpuGetCallingContextGfid(pPeerGpu, &peerGfid) == NV_OK);
+
+    //
+    // DynBar1P2P: symmetric to the create-side guard (see
+    // _kbusCreateStaticBar1IOMMUMapping): dynamic peers have no static region
+    // and were never IOMMU-mapped in this direction.
+    //
+    if (!kbusIsStaticBar1Enabled(pPeerGpu, pPeerKernelBus))
+    {
+        return;
+    }
 
     NV_ASSERT_OR_RETURN_VOID(pPeerKernelBus->bar1[peerGfid].staticBar1.pDmaMemDesc != NULL);
 
@@ -1690,6 +1872,20 @@ _kbusCreateStaticBar1IOMMUMapping
     NvU32 peerGpuGfid;
     MEMORY_DESCRIPTOR *pPeerDmaMemDesc = NULL;
     RmPhysAddr peerDmaAddr;
+
+    //
+    // DynBar1P2P: per-direction guard. The peer's static identity region only
+    // exists when the peer has static BAR1 enabled. For dynamic peers the
+    // initiator reaches allocations through per-allocation BAR1 windows
+    // (nv_gpu_ops.c), which carry their own IOMMU mappings -- nothing to do
+    // here. This makes the pair-level create/remove work for mixed
+    // static/dynamic pairs: each direction is mapped iff the accessed GPU
+    // (peer) is static.
+    //
+    if (!kbusIsStaticBar1Enabled(pPeerGpu, pPeerKernelBus))
+    {
+        return NV_OK;
+    }
 
     NV_ASSERT_OK_OR_RETURN(vgpuGetCallingContextGfid(pPeerGpu, &peerGpuGfid));
 
@@ -1886,6 +2082,12 @@ kbusCreateP2PMappingForBar1P2P_GH100
     if ((pKernelBus0->p2pPcieBar1.busBar1PeerRefcount[gpuInst1] == 0) &&
         (pKernelBus1->p2pPcieBar1.busBar1PeerRefcount[gpuInst0] == 0))
     {
+        //
+        // DynBar1P2P: per-direction guards inside map each direction iff the
+        // accessed (peer) GPU has static BAR1. static x static = both
+        // directions (original behavior, unchanged); mixed = one direction;
+        // dynamic x dynamic = no-op (windows carry their own mappings).
+        //
         NV_ASSERT_OK_OR_RETURN(_kbusCreateStaticBar1IOMMUMappingForGpuPair(pGpu0, pKernelBus0,
                                                                            pGpu1, pKernelBus1));
     }
@@ -1948,6 +2150,8 @@ kbusRemoveP2PMappingForBar1P2P_GH100
     if ((pKernelBus0->p2pPcieBar1.busBar1PeerRefcount[gpuInst1] == 0) &&
         (pKernelBus1->p2pPcieBar1.busBar1PeerRefcount[gpuInst0] == 0))
     {
+        // DynBar1P2P: per-direction guards inside (symmetric to create-side);
+        // directions toward dynamic peers are no-ops.
         _kbusRemoveStaticBar1IOMMUMappingForGpuPair(pGpu0, pKernelBus0, pGpu1, pKernelBus1);
     }
 

@@ -1115,6 +1115,46 @@ kbifClearConfigErrors_IMPL
     }
 }
 
+//
+// Dynamic BAR1 P2P is strictly opt-in per GPU. Do not arm it by chip family:
+// an absent key must retain the existing static/mixed-generation behavior.
+// Pair admission and BAR1 preconditions are checked separately in p2p_caps.c.
+//
+NvBool
+dynBar1P2PIsArmed(OBJGPU *pGpu)
+{
+    NvU32 data32;
+
+    return (osReadRegistryDword(pGpu, NV_REG_STR_RM_DYN_BAR1_P2P_ENABLE, &data32) == NV_OK) &&
+           (data32 == 1);
+}
+
+//
+// 3080-20g: the one refusal line of the dynamic BAR1 P2P route, for every
+// reason, at LEVEL_ERROR (release builds drop lower levels, nvlog_printf.c)
+// through the route's private rate limit (nv.c). Log only.
+//
+void
+dynBar1P2PLogRefusal
+(
+    OBJGPU     *pGpu,
+    const char *pReason,
+    NvU32       gpuInst0,
+    NvU32       gpuInst1
+)
+{
+    extern NvBool nv_dynbar1_log_ratelimit(void);
+
+    if (nv_dynbar1_log_ratelimit())
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "DynBar1P2P: GPU %04x:%02x:%02x: %s; BAR1 P2P not advertised "
+                  "for pair GPU%u <-> GPU%u\n",
+                  gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu),
+                  pReason, gpuInst0, gpuInst1);
+    }
+}
+
 /*!
  * @brief Regkey Overrides for Bif
  *
@@ -1129,13 +1169,11 @@ _kbifInitRegistryOverrides
 )
 {
     NvU32 data32;
+    NvBool bDynBar1P2PArmed = dynBar1P2PIsArmed(pGpu);
 
-    // P2P Override
-    //
-    // Mixed-generation experiment: force-enable P2P reads/writes so the
-    // platform chipset whitelist cannot veto the mailbox transport; leave
-    // atomics at default. pcieP2PType stays DEFAULT so the mailbox
-    // protocol (which scales beyond two GPUs) is selected, not BAR1.
+    // Preserve the validated mixed-generation read/write override. Dynamic
+    // BAR1 uses the same read/write enablement and leaves atomics at default;
+    // an explicit CL_FORCE_P2P registry value below still takes precedence.
     pKernelBif->p2pOverride =
         DRF_DEF(_REG_STR, _CL_FORCE_P2P, _READ, _ENABLE) |
         DRF_DEF(_REG_STR, _CL_FORCE_P2P, _WRITE, _ENABLE) |
@@ -1155,7 +1193,10 @@ _kbifInitRegistryOverrides
         pKernelBif->forceP2PType = data32;
     }
 
-    pKernelBif->pcieP2PType = NV_REG_STR_RM_PCIEP2P_TYPE_DEFAULT;
+    // 3080-20g: BAR1 P2P (no mailbox) on armed GPUs; stock default otherwise.
+    // An explicit RMPcieP2PType still wins (see _kbusPcieP2PTypeIsExplicitBar1).
+    pKernelBif->pcieP2PType = bDynBar1P2PArmed ? NV_REG_STR_RM_PCIEP2P_TYPE_BAR1 :
+                                                 NV_REG_STR_RM_PCIEP2P_TYPE_DEFAULT;
     if (osReadRegistryDword(pGpu, NV_REG_STR_RM_PCIEP2P_TYPE, &data32) == NV_OK)
     {
         pKernelBif->pcieP2PType = data32;
@@ -2218,4 +2259,3 @@ kbifWaitForConfigAccessAfterReset_IMPL
 
     return NV_ERR_GENERIC;
 }
-

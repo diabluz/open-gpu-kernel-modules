@@ -25,6 +25,7 @@
 #include "gpu/conf_compute/conf_compute.h"
 #include "gpu/gpu.h"
 #include "gpu/device/device.h"
+#include "p3_probe.h"
 #include "gpu/mmu/kern_gmmu.h"
 #include "gpu/bus/kern_bus.h"
 #include "gpu/bif/kernel_bif.h"
@@ -2895,6 +2896,11 @@ outer_loop:
         NV_ASSERT_TRUE_OR_GOTO(status, ppVaToType != NULL, NV_ERR_NO_MEMORY, map_cleanup);
         *ppVaToType = pType;
 
+        P3_PROBE(P3_TAG_APERT,
+                 "bar1 placement: va=0x%llx fbOff=0x%llx len=0x%llx res2M=%llu",
+                 mapRange.start, physRange.start, curMappingSize,
+                 mapRange.start & 0x1FFFFFULL);
+
         NV_ASSERT_OK_OR_GOTO(status, pCallback(pToken, physRange.start, mapRange.start, curMappingSize), va_cleanup);
 
         physRange.start += curMappingSize;
@@ -3023,7 +3029,9 @@ kbusMapFbAperture_GM107
     Bar1MappingType             *pMappingType;
     // TODO: Remove NO_REUSE on discontig when we support multi-range reuse.
     NvBool                       bDiscontig = !!(flags & BUS_MAP_FB_FLAGS_ALLOW_DISCONTIG);
-    NvBool                       bReuse = pKernelBus->bBar1ReuseEnabled && (!bDiscontig);
+    NvBool                       bDynBar1Window = !!(flags & BUS_MAP_FB_FLAGS_DYNAMIC_P2P);
+    NvBool                       bReuse = pKernelBus->bBar1ReuseEnabled && (!bDiscontig) &&
+                                          (!bDynBar1Window);
     NvU64                        cachingFlags =
         (bDiscontig ? 0 : REUSE_MAPPING_DB_MAP_FLAGS_SINGLE_RANGE) |
         (bReuse     ? 0 : REUSE_MAPPING_DB_MAP_FLAGS_NO_REUSE);
@@ -3031,10 +3039,18 @@ kbusMapFbAperture_GM107
     // BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED effectively implies we have a preallocated memArea.
     flags |= (flags & BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED) ? BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA : 0;
 
-    NV_ASSERT((flags & BUS_MAP_FB_FLAGS_FERMI_INVALID) == 0);
+    NV_ASSERT((flags & (BUS_MAP_FB_FLAGS_FERMI_INVALID &
+                        ~BUS_MAP_FB_FLAGS_DYNAMIC_P2P)) == 0);
     NV_ASSERT_OR_RETURN(!(flags & BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED) || pMemArea->numRanges == 1,
         NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(gfid != INVALID_P2P_GFID, NV_ERR_INVALID_STATE);
+    NV_ASSERT_OR_RETURN(!bDynBar1Window ||
+                        ((flags & BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA) &&
+                         (pMemArea != NULL) && (pMemArea->pRanges != NULL) &&
+                         (pMemArea->numRanges == 1) &&
+                         !(flags & (BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED |
+                                    BUS_MAP_FB_FLAGS_ALLOW_DISCONTIG))),
+                        NV_ERR_INVALID_ARGUMENT);
 
     pBar1VaInfo = &pKernelBus->bar1[gfid];
     pVAS = pBar1VaInfo->pVAS;
@@ -3055,8 +3071,17 @@ kbusMapFbAperture_GM107
     // or the allocation goes in the dynamic range, we will get NV_ERR_NOT_SUPPORTED
     // and fall through to the dynamic map (also used for initial static BAR1 setup itself)
     //
-    rmStatus = kbusGetStaticFbAperture_HAL(pGpu, pKernelBus, pMemDesc,
-                                           mapRange, pMemArea, flags);
+    if (bDynBar1Window)
+    {
+        // Dynamic windows are explicitly unmanaged and must never fall back to
+        // the static identity mapping or the mapping-reuse database.
+        rmStatus = NV_ERR_NOT_SUPPORTED;
+    }
+    else
+    {
+        rmStatus = kbusGetStaticFbAperture_HAL(pGpu, pKernelBus, pMemDesc,
+                                               mapRange, pMemArea, flags);
+    }
 
     if (rmStatus == NV_OK)
     {
@@ -3115,6 +3140,11 @@ kbusMapFbAperture_GM107
     // TODO: work this into reuse.
     if(flags & BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA)
     {
+        // Only the dynamic path requires a caller-owned range on entry.  Keep
+        // the stock unmanaged callers' behavior unchanged.
+        NV_ASSERT_OR_RETURN(!bDynBar1Window ||
+                            ((pMemArea != NULL) && (pMemArea->pRanges != NULL) &&
+                             (pMemArea->numRanges == 1)), NV_ERR_INVALID_ARGUMENT);
         pMemArea->numRanges = 1;
         pMemArea->pRanges[0].size = mapRange.size;
         rmStatus = _kbusMapAperture_GM107(pGpu, pKernelBus, pMemDesc, pVAS, mapRange.start,
@@ -3209,10 +3239,28 @@ kbusUnmapFbAperture_GM107
     Bar1MappingTypeSubmapStruct *pSubmap;
     Bar1MappingType             *pMappingType;
     Bar1MappingType            **ppMappingType;
+    NvBool           bDynBar1Window = !!(flags & BUS_MAP_FB_FLAGS_DYNAMIC_P2P);
+    NvBool           bMemAreaValid;
 
     NV_ASSERT_OR_RETURN(gfid != INVALID_P2P_GFID, NV_ERR_INVALID_STATE);
+    NV_ASSERT_OR_RETURN(!bDynBar1Window || (pMemDesc != NULL), NV_ERR_INVALID_ARGUMENT);
 
     pBar1VaInfo = &pKernelBus->bar1[gfid];
+    bMemAreaValid = (memArea.pRanges != NULL) && (memArea.numRanges > 0);
+
+    // A dynamic window is always an unmanaged, single-range allocation owned
+    // by nv_gpu_ops.c.  Its range start is the allocator's actual VA block
+    // base (not the logical byte-zero address), so vaspaceFree can find the
+    // exact allocation even when the mapping had a physical-page prefix.
+    if (bDynBar1Window &&
+        (!(flags & BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA) ||
+         (flags & (BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED |
+                   BUS_MAP_FB_FLAGS_ALLOW_DISCONTIG)) ||
+         !bMemAreaValid || (memArea.numRanges != 1) ||
+         (memArea.pRanges[0].size == 0)))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
 
     // Use root memdesc if the PTE kind is the same
     pRootMemDesc = memdescGetRootMemDesc(pMemDesc, NULL);
@@ -3221,7 +3269,16 @@ kbusUnmapFbAperture_GM107
         pMemDesc = pRootMemDesc;
     }
 
-    rmStatus = kbusDecreaseStaticBar1Refcount_HAL(pGpu, pKernelBus, pMemDesc, &memArea);
+    if (bDynBar1Window)
+    {
+        // Never let a dynamic window enter the static-refcount path.
+        rmStatus = NV_ERR_NOT_SUPPORTED;
+    }
+    else
+    {
+        rmStatus = kbusDecreaseStaticBar1Refcount_HAL(pGpu, pKernelBus, pMemDesc,
+                                                      &memArea);
+    }
 
     //
     // If ok, then static BAR1 code has successfully decreased ref count
@@ -3246,7 +3303,8 @@ kbusUnmapFbAperture_GM107
 
         // TODO: investigate whether the tegra wbinvd flush is really necessary, seems only useful for SYSMEM_COH
         memdescFlushCpuCaches(pGpu, pMemDesc);
-        dmaFreeMapping_HAL(pGpu, pDma, pVAS, memArea.pRanges[0].start, pMemDesc, 0, NULL);
+        rmStatus = dmaFreeMapping_HAL(pGpu, pDma, pVAS, memArea.pRanges[0].start,
+                                      pMemDesc, 0, NULL);
 
         goto done;
     }
@@ -3268,6 +3326,11 @@ kbusUnmapFbAperture_GM107
 
     // Delete map and supermap if we reduce refcount to 0.
     pMappingType->refCount--;
+    P3_PROBE(P3_TAG_MAP,
+             "bar1 unmap: va=0x%llx len=0x%llx refCount=%u",
+             memArea.pRanges[0].start,
+             memArea.pRanges[0].size,
+             pMappingType->refCount);
     if (pMappingType->refCount == 0)
     {
         mapRemove(&pSubmap->mappingSubmap, pMappingType);
@@ -3342,6 +3405,8 @@ _kbusMapAperture_GM107
     NV_STATUS           rmStatus = NV_ERR_GENERIC;
     VirtMemAllocator   *pDma;
     NvU32               dmaFlags = kbusConvertBusMapFlagsToDmaFlags(pKernelBus, pMemDesc, mapFlags);
+    NvU32               dmaFlags2 = (mapFlags & BUS_MAP_FB_FLAGS_DYNAMIC_P2P) ?
+                                    DMA_FLAGS2_DYN_BAR1_P2P : 0;
     MEMORY_DESCRIPTOR  *pTempMemDesc;
 
     pDma  = GPU_GET_DMA(pGpu);
@@ -3349,7 +3414,8 @@ _kbusMapAperture_GM107
     rmStatus = memdescCreateSubMem(&pTempMemDesc, pMemDesc, pGpu, offset, *pLength);
     if (NV_OK == rmStatus)
     {
-        rmStatus = dmaAllocMapping_HAL(pGpu, pDma, pVAS, pTempMemDesc, pAperOffset, dmaFlags, 0, NULL, swizzId);
+        rmStatus = dmaAllocMapping_HAL(pGpu, pDma, pVAS, pTempMemDesc, pAperOffset,
+                                       dmaFlags, dmaFlags2, NULL, swizzId);
         memdescFree(pTempMemDesc);
         memdescDestroy(pTempMemDesc);
     }

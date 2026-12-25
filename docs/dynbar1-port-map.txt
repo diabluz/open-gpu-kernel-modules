@@ -1,0 +1,119 @@
+# DynBar1 port map — precision2
+
+## Worktree and source selection
+
+- Driver worktree: `/home/diabluz/devel/open-gpu-kernel-modules-mailbox`.
+- Port branch: `dynbar1-port`, based on `mailbox-mixed-arch` @ `f6ae5541`
+  (620.70.10 plus the four local mixed-generation/clamp commits).
+- Source snapshot: `dynbar1/main` commit `212a86a7`.
+- Source diff base: `a4b95f6a` (stock 620.73.04).
+- Source series: `git diff a4b95f6a 212a86a7 -- kernel-open src/nvidia`.
+  This is 41 files, approximately 2748 insertions and 291 deletions.
+- Do not apply later `dynbar1/main` commits wholesale. The branch contains later
+  driver and userspace changes that are not part of this port.
+- Geometry, guard, probe, and validation changes belong in
+  `/home/diabluz/devel/p2p-rebar`, which is not a Git repository.
+
+## Binding port requirements
+
+1. Preserve the local mixed-generation and half-window clamp patches. Review every
+   overlapping hunk; do not replace them with the upstream snapshot blindly.
+2. Make dynamic BAR1 P2P opt-in per device. No dynamic key means the existing
+   static behavior remains the regression/fallback path.
+3. Support mixed Ada/Blackwell pairs without a kernel architecture/generation
+   refusal. Test userspace separately; only patch libcuda with an exact matching
+   signature if it actually refuses.
+4. Full-VRAM requirement means piecewise reachability: every FB byte must be
+   peer-reachable in window-sized pieces over time, not simultaneous full-FB
+   mappings. A single allocation larger than the owner BAR must fail that map
+   cleanly; workloads must chunk it.
+5. Geometry and per-device keys must be derived at runtime from enumeration and
+   PCI device/subsystem IDs. No hardcoded BDFs, FB sizes, BAR sizes, or slot
+   geometry in the driver port or planner.
+6. Preserve per-remote-GPU budgets and clean refusal on oversubscription. Never
+   silently alias a mapping or disable a whole pair.
+7. Do not import the upstream Intel-client CPU refusal as an unconditional policy
+   on this i9-11900K. Validate peer reads and use an explicit platform policy if
+   a refusal is ever needed.
+8. Keep stock modules on disk and load branch modules by path only. Never run
+   `install.sh` from this branch. Never run PCI surgery with an active CUDA
+   context, never reboot from automation, and ask before every reboot.
+
+## Blob classification
+
+`HEAD` is the validated mailbox worktree before the port. `source base` is
+`a4b95f6a`; `target` is `212a86a7`. A clean-apply candidate still receives a
+three-way apply and build check; it is not a blanket authorization to discard
+local history.
+
+| File | HEAD | source base | target | disposition |
+|---|---:|---:|---:|---|
+| `kernel-open/common/inc/nv-linux.h` | 96905a57 | 96905a57 | 57aaaa8a | clean apply candidate |
+| `kernel-open/common/inc/nv-pci.h` | 8a15d47d | 8a15d47d | b5598007 | clean apply candidate |
+| `kernel-open/common/inc/nv.h` | f29a34b9 | f29a34b9 | cd1bc34e | clean apply candidate |
+| `kernel-open/nvidia-uvm/uvm_devmem.c` | f553b250 | f553b250 | 15302315 | clean apply candidate |
+| `kernel-open/nvidia-uvm/uvm_gpu.c` | b9b77007 | b9b77007 | b82a3cc3 | clean apply candidate |
+| `kernel-open/nvidia-uvm/uvm_gpu.h` | f8aa154b | 3e4feef5 | d2689093 | review local drift |
+| `kernel-open/nvidia-uvm/uvm_mmu.c` | b16e7822 | b16e7822 | 09d700bc | clean apply candidate |
+| `kernel-open/nvidia-uvm/uvm_va_space.c` | 3a2b9187 | 3a2b9187 | 32b6abc9 | clean apply candidate |
+| `kernel-open/nvidia/nv-dma.c` | c0dfbb1a | c0dfbb1a | a8c15cf3 | clean apply candidate |
+| `kernel-open/nvidia/nv-mmap.c` | 617fb0fb | 617fb0fb | 485c19ef | clean apply candidate |
+| `kernel-open/nvidia/nv-usermap.c` | 74d38514 | 74d38514 | e9e7ab87 | clean apply candidate |
+| `kernel-open/nvidia/nv.c` | 03bc901c | 03bc901c | 13f919a6 | clean apply candidate |
+| `kernel-open/nvidia/nvidia.Kbuild` | e1e33a55 | e1e33a55 | 704cc100 | clean apply candidate |
+| `kernel-open/nvidia/os-mlock.c` | 2c67a738 | 2c67a738 | b8fda463 | clean apply candidate |
+| `src/nvidia/Makefile` | 87c936ea | 87c936ea | 26b00ecc | clean apply candidate |
+| `src/nvidia/arch/nvalloc/unix/include/nv.h` | 75a5d3f9 | 75a5d3f9 | 827e9bb9 | clean apply candidate |
+| `src/nvidia/arch/nvalloc/unix/src/os.c` | 683a4dca | 683a4dca | ca93f238 | clean apply candidate |
+| `src/nvidia/arch/nvalloc/unix/src/osmemdesc.c` | 43524f05 | 43524f05 | 414735c1 | clean apply candidate |
+| `src/nvidia/generated/g_kern_bus_nvoc.c` | 90ad39db | 273d4945 | 31ecb892 | review local drift |
+| `src/nvidia/generated/g_virt_mem_allocator_nvoc.c` | ecd7f52a | ecd7f52a | c5978014 | clean apply candidate |
+| `src/nvidia/inc/kernel/gpu/bif/kernel_bif.h` | 379dc412 | 379dc412 | 78626101 | clean apply candidate |
+| `src/nvidia/inc/kernel/rmapi/mapping_list.h` | 24bda82b | 78e8a9ff | 512ce3c4 | review local drift |
+| `src/nvidia/inc/p3_probe.h` | - | - | 464af23f | clean apply candidate |
+| `src/nvidia/interface/nvrm_registry.h` | a8ac3305 | bb8eb0da | 0104ff9b | review local drift |
+| `src/nvidia/src/kernel/gpu/bif/kernel_bif.c` | 49ca4953 | e408c552 | ea8c439b | review local drift |
+| `src/nvidia/src/kernel/gpu/bus/arch/hopper/kern_bus_gh100.c` | 2f5ee2e3 | 2f5ee2e3 | 352ccb92 | clean apply candidate |
+| `src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c` | 14944a4c | 14944a4c | 351a1db8 | clean apply candidate |
+| `src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm200.c` | ee84ee36 | a18038a5 | d12919dc | review local drift |
+| `src/nvidia/src/kernel/gpu/bus/arch/pascal/kern_bus_gp100.c` | 0179354a | e0d8d779 | 63d7ba75 | review local drift |
+| `src/nvidia/src/kernel/gpu/bus/arch/turing/kern_bus_tu102.c` | 9bd407e6 | da0700c3 | 33132151 | review local drift |
+| `src/nvidia/src/kernel/gpu/bus/kern_bus.c` | aa6bd75f | 13b56067 | 89d80830 | review local drift |
+| `src/nvidia/src/kernel/gpu/bus/p2p_api.c` | 38aeeb87 | 38aeeb87 | e92f3e0b | clean apply candidate |
+| `src/nvidia/src/kernel/gpu/mem_mgr/arch/hopper/virt_mem_allocator_gh100.c` | 3e707ed2 | 3e707ed2 | 4ef2e999 | clean apply candidate |
+| `src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c` | bc9de2b0 | bc9de2b0 | a233f7b9 | clean apply candidate |
+| `src/nvidia/src/kernel/gpu/mem_mgr/mem_desc.c` | a6bdffde | ee89c0ee | dc29511b | review local drift |
+| `src/nvidia/src/kernel/mem_mgr/io_vaspace.c` | e92713c2 | e92713c2 | e2b525e3 | clean apply candidate |
+| `src/nvidia/src/kernel/mem_mgr/virtual_mem.c` | 81d135b0 | 81d135b0 | 94289d8d | clean apply candidate |
+| `src/nvidia/src/kernel/platform/cpu.c` | fcc9e217 | fcc9e217 | 3e9e7acf | clean apply candidate |
+| `src/nvidia/src/kernel/platform/p2p/p2p_caps.c` | 49af0dfd | 0c4e5211 | adfd8ebd | review local drift |
+| `src/nvidia/src/kernel/rmapi/mapping_cpu.c` | fc7554c9 | fc7554c9 | 68c108af | clean apply candidate |
+| `src/nvidia/src/kernel/rmapi/nv_gpu_ops.c` | 5c217c45 | 5c217c45 | 956d3013 | clean apply candidate |
+
+## Local patches that must survive the merge
+
+- `5e281f89`: mixed-generation mailbox compatibility.
+- `bd401549`: UVM device-P2P VMA lifecycle backport.
+- `85d6943e`: mixed-architecture BAR1 P2P/HAL dispatch.
+- `f6ae5541`: bounded half-window static-BAR1 clamp.
+
+The files with local drift are called out above. In particular, preserve the
+local BAR1 dispatch and clamp semantics while adding dynamic-window support.
+
+## Milestones
+
+- M1: registry/BIF and compile-gated instrumentation; build only.
+- M2: bus/P2P core and dynamic window allocator; generation-agnostic opt-in.
+- M3: memory mapping and per-remote-GPU budget accounting; merge with local
+  clamp/reporting changes.
+- M4: OS and mmap layer, including opt-in peer-BAR1 I/O memory.
+- M5: UVM managed/HMM gate and counters.
+- M6: separate, clearly flagged sub-FB policy relaxation with per-map refusal.
+
+## Validation order
+
+No-key load/initialization smoke first. Then geometry dry-run and review, followed
+by same-generation integrity, mixed-generation integrity, full directed-pair
+copy/write and peer-read checks, cyclic full-FB scans, oversubscription/fairness
+checks, Xid/AER review, and only then benchmarks and NCCL. Any data mismatch,
+new Xid/AER, or gate-counter increment stops the bring-up.

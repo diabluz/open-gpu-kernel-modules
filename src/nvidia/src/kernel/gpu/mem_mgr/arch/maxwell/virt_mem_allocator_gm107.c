@@ -142,6 +142,10 @@
 
 #include "vgpu/rpc.h"
 
+// Stack of dynamic BAR1 window map contexts.  The remote GPU lock serializes
+// changes to each per-GPU entry; pPrev preserves nested map requests.
+DynBar1P2PWindowMapContext *g_dynBar1P2PWindowMapContext[NV_MAX_DEVICES];
+
 #define _MMUXLATEVADDR_FLAG_SHOW_INVALID        NVBIT(0)
 #define _MMUXLATEVADDR_FLAG_VALIDATE_ONLY       NVBIT(1) // incomplete
 #define _MMUXLATEVADDR_FLAG_VALIDATE_TERSELY    NVBIT(2) // incomplete
@@ -375,6 +379,9 @@ dmaAllocMapping_GM107
         NvBool             bAllocVASpace;
         NvBool             bIsBarOrPerf;
         NvBool             bIsBar1;
+        NvBool             bDynBar1Window;
+        NvU64              vaSize;
+        DynBar1P2PWindowMapContext *pDynBar1Context;
         NvBool             bIsMIGMemPartitioningEnabled;
         RmPhysAddr        *pPteArray;
         DMA_PAGE_ARRAY     pageArray;
@@ -413,7 +420,32 @@ dmaAllocMapping_GM107
                                                DMA_DEFER_TLB_INVALIDATE : DMA_TLB_INVALIDATE;
     pLocals->bAllocVASpace      = FLD_TEST_DRF(OS46, _FLAGS, _DMA_UNICAST_REUSE_ALLOC, _FALSE, flags);
     pLocals->bIsBar1            = (vaspaceGetFlags(pVAS) & VASPACE_FLAGS_BAR_BAR1) != 0;
+    pLocals->bDynBar1Window     = (flags2 & DMA_FLAGS2_DYN_BAR1_P2P) != 0;
     pLocals->bIsMIGMemPartitioningEnabled = (pKernelMIGManager != NULL) && kmigmgrIsMIGMemPartitioningEnabled(pGpu, pKernelMIGManager);
+
+    // A dynamic window must have a caller-owned result context and must allocate
+    // its own VA block.  Refuse fixed or non-BAR1 use before creating any PTEs.
+    // Save the context pointer: a nested map may push another context, but this
+    // mapping must always report to the context that requested it.
+    if (pLocals->bDynBar1Window)
+    {
+        NvU32 gpuInst = gpuGetInstance(pGpu);
+        if ((gpuInst >= NV_MAX_DEVICES) ||
+            (g_dynBar1P2PWindowMapContext[gpuInst] == NULL))
+        {
+            status = NV_ERR_INVALID_STATE;
+            goto cleanup;
+        }
+        pLocals->pDynBar1Context = g_dynBar1P2PWindowMapContext[gpuInst];
+    }
+
+    if (pLocals->bDynBar1Window &&
+        (!pLocals->bIsBar1 || !pLocals->bAllocVASpace ||
+         pLocals->pDynBar1Context->bValid))
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto cleanup;
+    }
 
     pLocals->writeOnly  = (NVOS46_FLAGS_ACCESS_WRITE_ONLY == DRF_VAL(OS46, _FLAGS, _ACCESS, flags));
     pLocals->readOnly   = (NVOS46_FLAGS_ACCESS_READ_ONLY == DRF_VAL(OS46, _FLAGS, _ACCESS, flags)) ?
@@ -906,8 +938,19 @@ dmaAllocMapping_GM107
         //
         if (pLocals->bIsBar1)
         {
-            vaAlign = NV_MAX(vaAlign, pLocals->vaspaceBigPageSize);
+            // Dynamic peer windows need 2 MiB placement.  All other BAR1
+            // mappings retain the stock big-page alignment.  The explicit
+            // flags2 marker avoids affecting nested or unrelated BAR1 maps.
+            vaAlign = NV_MAX(vaAlign, pLocals->bDynBar1Window ? RM_PAGE_SIZE_2M :
+                                                              pLocals->vaspaceBigPageSize);
             vaSize  = RM_ALIGN_UP(pLocals->mapLength, vaAlign);
+        }
+        if (pLocals->bDynBar1Window &&
+            ((vaSize == 0) || (vaSize < pLocals->mapLength) ||
+             ((vaSize & (RM_PAGE_SIZE_2M - 1)) != 0)))
+        {
+            status = NV_ERR_INVALID_ARGUMENT;
+            goto cleanup;
         }
         if (FLD_TEST_DRF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE, flags))
         {
@@ -991,12 +1034,21 @@ dmaAllocMapping_GM107
             NV_PRINTF(LEVEL_ERROR, "can't alloc VA space for mapping.\n");
             goto cleanup;
         }
+        pLocals->vaSize = vaSize;
         NV_ASSERT_OR_ELSE(0 == (pLocals->vaLo & (pLocals->pageSize - 1)),
             status = NV_ERR_INVALID_STATE;
             goto cleanup; );
         NV_ASSERT_OR_ELSE(vaSize >= pLocals->mapLength,
             status = NV_ERR_INVALID_STATE;
             goto cleanup; );
+        if (pLocals->bDynBar1Window &&
+            (((pLocals->vaLo & (RM_PAGE_SIZE_2M - 1)) != 0) ||
+             (pLocals->vaLo > (NV_U64_MAX - vaSize)) ||
+             (pLocals->mapLength > vaSize)))
+        {
+            status = NV_ERR_INVALID_STATE;
+            goto fail_post_register;
+        }
     }
     else
     {
@@ -1394,6 +1446,25 @@ dmaAllocMapping_GM107
     }
 
 mapping_done:
+    if ((NV_OK == status) && pLocals->bDynBar1Window)
+    {
+        DynBar1P2PWindowMapContext *pCtx = pLocals->pDynBar1Context;
+
+        // The context and VA allocation were validated before any PTEs were
+        // published.  Do not turn a successful mapping into a failure here:
+        // the failure path only frees VA and would leave live PTEs behind.
+        NV_ASSERT(pCtx != NULL);
+        NV_ASSERT(pLocals->bAllocVASpace && (pLocals->vaSize != 0));
+
+        // vaLo/vaSize describe VA ownership and budget accounting.  mapLength
+        // includes any physical-page prefix; pageOffset locates logical byte 0.
+        pCtx->vaLo       = pLocals->vaLo;
+        pCtx->vaSize     = pLocals->vaSize;
+        pCtx->pageOffset = pLocals->pageOffset;
+        pCtx->mapLength  = pLocals->mapLength;
+        pCtx->bValid     = NV_TRUE;
+    }
+
     if (NV_OK == status)
     {
         //
@@ -1550,7 +1621,7 @@ dmaFreeMapping_GM107
     }
     else
     {
-        vaspaceFree(pVAS, vAddr);
+        status = vaspaceFree(pVAS, vAddr);
     }
 
     //
