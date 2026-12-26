@@ -89,6 +89,9 @@ NV_STATUS     nv_parse_per_device_option_string(nvidia_stack_t *sp,
                                                 nv_state_t *current_nv);
 NV_STATUS     nv_parse_per_device_binary_option_string(nvidia_stack_t *sp,
                                                        nv_state_t *current_nv);
+NV_STATUS     nv_get_resizable_bar_target_mb(struct pci_dev *pci_dev,
+                                              NvU32 *target_mb,
+                                              NvBool *found);
 void          nv_enable_cdmm_mode(nvidia_stack_t *sp);
 NvBool        nv_is_galaxy_workstation         (void);
 

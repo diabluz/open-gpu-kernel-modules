@@ -1696,6 +1696,7 @@ extern NvU32 NVreg_RegisterPCIDriver;
 extern NvU32 NVreg_RegisterPlatformDeviceDriver;
 extern NvU32 NVreg_EnablePCIeErrorRecovery;
 extern NvU32 NVreg_EnableResizableBar;
+extern NvU32 NVreg_ResizableBarMaxMB;
 extern NvU32 NVreg_TegraGpuPgMask;
 extern NvU32 NVreg_EnableNonblockingOpen;
 extern NvU32 NVreg_UseKernelSuspendNotifiers;

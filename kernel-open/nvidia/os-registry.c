@@ -30,6 +30,9 @@
 #include <linux/firmware.h>
 
 #define NV_BINARY_REGISTRY_FIRMWARE_DIR "nvidia/"
+#define NV_REG_STR_RESIZABLE_BAR_TARGET_MB "ResizableBarTargetMB"
+#define NV_REG_STR_DYN_BAR1_P2P_ENABLE     "RMDynBar1P2PEnable"
+#define NV_REG_STR_RM_FORCE_STATIC_BAR1    "RMForceStaticBar1"
 
 static NV_STATUS
 nv_parse_binary_registry_token(const char *param_name, char *token,
@@ -273,6 +276,224 @@ done:
     return status;
 }
 
+/*
+ * Read the planner-supplied VRAM target for an early PCI probe.  This is an
+ * OS-only key in NVreg_RegistryDwordsPerDevice; it is not an RM registry key
+ * and must not be confused with OverrideFbSize (which changes usable VRAM).
+ * The target is the runtime FB size in MiB.  The early ReBAR code selects the
+ * largest supported size not exceeding min(target, NVreg_ResizableBarMaxMB).
+ *
+ * A target is useful only for an explicitly armed dynamic route.  Require
+ * RMDynBar1P2PEnable=1 and RMForceStaticBar1=0 in the same matching pci=
+ * scope as the target.  This keeps the no-key clamp/static path and explicit
+ * off/fallback configurations from being resized by a planner manifest.
+ *
+ * Return NV_ERR_INVALID_ARGUMENT for a malformed, duplicate, unmatched, or
+ * incomplete target scope so the caller leaves BAR1 unchanged instead of
+ * falling back to an unconstrained largest-supported-size resize.
+ */
+NV_STATUS nv_get_resizable_bar_target_mb(struct pci_dev *pci_dev,
+                                          NvU32 *target_mb,
+                                          NvBool *found)
+{
+    NV_STATUS status = NV_OK;
+    char *option_string = NULL;
+    char *ptr, *entry, *name, *value;
+    NvBool in_scope = NV_FALSE;
+    NvBool scope_match = NV_FALSE;
+    NvBool scope_target = NV_FALSE;
+    NvBool scope_dyn_present = NV_FALSE;
+    NvBool scope_dyn_enabled = NV_FALSE;
+    NvBool scope_static_present = NV_FALSE;
+    NvBool scope_static_dynamic = NV_FALSE;
+    NvBool any_policy = NV_FALSE;
+    NvU32 scope_target_mb = 0;
+    NvU32 selected_target_mb = 0;
+    NvU32 matching_scope_count = 0;
+    NvU32 matching_target_count = 0;
+    NvU32 matching_complete_count = 0;
+    NvU32 domain, bus, slot, func;
+    NvU32 value32;
+
+    if ((pci_dev == NULL) || (target_mb == NULL) || (found == NULL))
+        return NV_ERR_INVALID_ARGUMENT;
+
+    *found = NV_FALSE;
+    *target_mb = 0;
+
+    if (NVreg_RegistryDwordsPerDevice == NULL)
+        return NV_OK;
+
+    option_string = rm_remove_spaces(NVreg_RegistryDwordsPerDevice);
+    if (option_string == NULL)
+        return NV_ERR_NO_MEMORY;
+
+    ptr = option_string;
+    while ((entry = strsep(&ptr, ";")) != NULL)
+    {
+        if (!strlen(entry))
+            continue;
+
+        name = strsep(&entry, "=");
+        value = strsep(&entry, "=");
+        if ((name == NULL) || !strlen(name) || (value == NULL) ||
+            !strlen(value) || (strsep(&entry, "=") != NULL))
+        {
+            status = NV_ERR_INVALID_ARGUMENT;
+            goto done;
+        }
+
+        if (strcmp(name, NV_REG_PCI_DEVICE_BDF) == 0)
+        {
+            // Finish the preceding scope before starting a new one.  Policy
+            // keys must be validated in the same scope as the target.
+            if (in_scope && scope_match)
+            {
+                matching_scope_count++;
+                if (scope_target)
+                {
+                    matching_target_count++;
+                    selected_target_mb = scope_target_mb;
+                }
+                if (scope_target && scope_dyn_present && scope_dyn_enabled &&
+                    scope_static_present && scope_static_dynamic)
+                {
+                    matching_complete_count++;
+                }
+            }
+
+            status = pci_str_to_bdf(value, &domain, &bus, &slot, &func);
+            if (status != NV_OK)
+                goto done;
+
+            in_scope = NV_TRUE;
+            scope_match = (domain == NV_PCI_DOMAIN_NUMBER(pci_dev)) &&
+                          (bus == NV_PCI_BUS_NUMBER(pci_dev)) &&
+                          (slot == NV_PCI_SLOT_NUMBER(pci_dev)) &&
+                          (func == PCI_FUNC(pci_dev->devfn));
+            scope_target = NV_FALSE;
+            scope_target_mb = 0;
+            scope_dyn_present = NV_FALSE;
+            scope_dyn_enabled = NV_FALSE;
+            scope_static_present = NV_FALSE;
+            scope_static_dynamic = NV_FALSE;
+            continue;
+        }
+
+        // The native per-device parser ignores entries before the first pci=
+        // scope.  Target/dynamic keys there are ambiguous, so fail closed.
+        if (!in_scope)
+        {
+            if ((strcmp(name, NV_REG_STR_RESIZABLE_BAR_TARGET_MB) == 0) ||
+                (strcmp(name, NV_REG_STR_DYN_BAR1_P2P_ENABLE) == 0) ||
+                (strcmp(name, NV_REG_STR_RM_FORCE_STATIC_BAR1) == 0))
+            {
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto done;
+            }
+            continue;
+        }
+
+        if (strcmp(name, NV_REG_STR_RESIZABLE_BAR_TARGET_MB) == 0)
+        {
+            // Duplicate keys are ambiguous even in a scope for another BDF.
+            if (scope_target || (kstrtou32(value, 0, &value32) != 0) ||
+                (value32 == 0))
+            {
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto done;
+            }
+            scope_target = NV_TRUE;
+            scope_target_mb = value32;
+            any_policy = NV_TRUE;
+            continue;
+        }
+
+        if (strcmp(name, NV_REG_STR_DYN_BAR1_P2P_ENABLE) == 0)
+        {
+            if (scope_dyn_present || (kstrtou32(value, 0, &value32) != 0) ||
+                (value32 > 1))
+            {
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto done;
+            }
+            scope_dyn_present = NV_TRUE;
+            scope_dyn_enabled = (value32 == 1);
+            any_policy = NV_TRUE;
+            continue;
+        }
+
+        if (strcmp(name, NV_REG_STR_RM_FORCE_STATIC_BAR1) == 0)
+        {
+            if (scope_static_present || (kstrtou32(value, 0, &value32) != 0) ||
+                (value32 > 2))
+            {
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto done;
+            }
+            scope_static_present = NV_TRUE;
+            scope_static_dynamic = (value32 == 0);
+            any_policy = NV_TRUE;
+            continue;
+        }
+    }
+
+    // Account for the final scope.
+    if (in_scope && scope_match)
+    {
+        matching_scope_count++;
+        if (scope_target)
+        {
+            matching_target_count++;
+            selected_target_mb = scope_target_mb;
+        }
+        if (scope_target && scope_dyn_present && scope_dyn_enabled &&
+            scope_static_present && scope_static_dynamic)
+        {
+            matching_complete_count++;
+        }
+    }
+
+    // Never fall back to an unconstrained largest-supported-size resize when
+    // any target/dynamic policy was supplied.  Repeated matching scopes and
+    // duplicate targets are ambiguous and must leave BAR1 unchanged.
+    if (((matching_scope_count > 1) && any_policy) ||
+        (matching_target_count > 1))
+    {
+        status = NV_ERR_INVALID_ARGUMENT;
+        goto done;
+    }
+
+    if (matching_target_count == 1)
+    {
+        // The target, dynamic opt-in, and static-mode override must all be in
+        // the one matching scope, with the exact dynamic values.
+        if (matching_complete_count != 1)
+        {
+            status = NV_ERR_INVALID_ARGUMENT;
+            goto done;
+        }
+        *target_mb = selected_target_mb;
+        *found = NV_TRUE;
+    }
+    else if (any_policy)
+    {
+        // This includes a target for another BDF and dynamic policy without a
+        // target.  Returning success here would permit an unsafe resize.
+        status = NV_ERR_INVALID_ARGUMENT;
+        goto done;
+    }
+
+done:
+    if (status != NV_OK)
+    {
+        *found = NV_FALSE;
+        *target_mb = 0;
+    }
+    os_free_mem(option_string);
+    return status;
+}
+
 /*!
  * @brief This function checks NVreg_CoherentGPUMemoryMode on GPU initialization
  * to set the right defaults, which can be platform specific and implied. Previously
@@ -487,6 +708,11 @@ NV_STATUS nv_parse_per_device_option_string(nvidia_stack_t *sp,
             // in the commandline.
             //
             if (!nv)
+                continue;
+
+            // This key is consumed only by the early PCI ReBAR probe.  It is
+            // deliberately not an RM registry key (OverrideFbSize is different).
+            if (strcmp(name, NV_REG_STR_RESIZABLE_BAR_TARGET_MB) == 0)
                 continue;
 
             data = (NvU32)simple_strtoul(value, NULL, 0);
