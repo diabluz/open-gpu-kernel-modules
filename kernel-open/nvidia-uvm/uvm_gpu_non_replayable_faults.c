@@ -34,6 +34,7 @@
 #include "uvm_va_range.h"
 #include "uvm_kvmalloc.h"
 #include "uvm_ats_faults.h"
+#include "uvm_map_external.h"
 
 // In the context of a CUDA application using Unified Memory, it is sometimes
 // assumed that there is a single type of fault, originated by a memory
@@ -800,8 +801,41 @@ static NV_STATUS service_fault_once(uvm_parent_gpu_t *parent_gpu,
                                                  &non_replayable_faults->fault_service_tracker);
             }
         }
-        else
-            status = service_non_managed_fault(gpu_va_space, mm, fault_entry, status);
+        else {
+            // dynamic BAR1 P2P tier-2 M3: a CE (or PBDMA) fault on a
+            // demand-marker peer mapping. Try demand service before
+            // declaring this a non-managed fault: it establishes/slides
+            // the window and installs the faulted block's PTEs plus TLB
+            // invalidate, chaining its pushes onto fault_service_tracker.
+            // The clear_faulted_on_gpu() below ACQUIRES that same
+            // tracker, so the hardware "fault and switch" re-schedule of
+            // the preempted channel is ordered strictly after the window
+            // is live, and the re-executed push sees real translations.
+            // Demand service returning an error (address not in a
+            // demand-eligible mapping, refused/latched demand, budget)
+            // falls through to today's contained-fatal path UNCHANGED -
+            // the fail-closed law is preserved bit-for-bit.
+            NvU64 demand_chunk_start = 0;
+            NvU64 demand_chunk_end = 0;
+            NV_STATUS lookup_status = status;
+
+            status = uvm_ext_map_demand_service_fault(va_space,
+                                                      gpu,
+                                                      fault_entry->fault_address,
+                                                      &non_replayable_faults->fault_service_tracker,
+                                                      &demand_chunk_start,
+                                                      &demand_chunk_end);
+            if (status == NV_OK) {
+                UVM_DBG_PRINT("dynamic BAR1 P2P: demand window serviced non-replayable fault @0x%llx on %s (engine %u)\n",
+                              fault_entry->fault_address,
+                              uvm_gpu_name(gpu),
+                              fault_entry->fault_source.mmu_engine_id);
+            } else {
+                status = service_non_managed_fault(gpu_va_space, mm,
+                                                   fault_entry,
+                                                   lookup_status);
+            }
+        }
 
         // We are done, we clear the faulted bit on the channel, so it can be
         // re-scheduled again
