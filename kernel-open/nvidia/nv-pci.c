@@ -831,6 +831,18 @@ struct nv_rebar_plan {
     unsigned int   domain;
     u8             bus;
     u8             devfn;
+    /* Branch DSP identity captured at plan build (pass entry): the
+     * presence-recovery tail needs it after the device itself has
+     * vanished from the tree (boot-6). */
+    u8             dsp_bus;
+    u8             dsp_devfn;
+    bool           dsp_valid;
+    bool           deferred;      /* multi-endpoint branch: grow via
+                                   * pref repack, bridges never removed */
+    bool           pure_grow;     /* BOOT-25: deferred row selected for
+                                   * the no-link-event pref growth */
+    bool           pg_done;       /* branch already grew (or unwound):
+                                   * sibling rows must not retry */
     int            size_exp;
     bool           need_program;   // ctrl differs from target (else: repair-only)
     u16            saved_cmd;
@@ -1363,6 +1375,139 @@ static u64 nv_rebar_bar_size(struct pci_dev *dev, int residx, int reg,
 /* ---- occupied ranges from the live resource trees (rebar_v25) ---- */
 struct nv_rebar_occ { u64 s, e; };
 static struct nv_rebar_occ g_nv_rebar_occs[NV_REBAR_MAX_OCC];
+
+/*
+ * BDF records excluded from the next collect_occupied(): the chain
+ * bridges whose OWN windows repair_side is about to union-expand.
+ * Counting an ancestor window as occupied would make find_gap jump
+ * over it - fatal since the kernel's re-add repacks size the root
+ * port window to hundreds of GB (boot-5: 00:01.0 [4016000000-
+ * 7e271fffff]), which "occupied" leaves no candidate at all.  The
+ * feasibility loop already checks those windows' union/coverage.
+ */
+static struct pci_dev *g_nv_rebar_occ_excl[NV_REBAR_MAX_CHAIN];
+static int g_nv_rebar_nexcl;
+
+/*
+ * ONE link-generation per endpoint per load (boot-17 law).  A GPU's
+ * PCIe link may drop exactly ONCE between insmod and bind - by the
+ * wave's branch removal, a repack's slot SBR, a replace_endpoint, or
+ * a presence-restore bridge removal, whichever acts first.  A SECOND
+ * generation on the same slot produced the bind poison in every
+ * observed case: boot-17's 0d achieved perfect geometry (8G @
+ * 4c00000000, audit CLEAN) after TWO repack generations and still
+ * died MMUTest 0xabcdabdd; boots 13/14 lost 05 and poisoned 08 to
+ * end-of-pass re-stages; boot-16 lost both deferred GPUs to a revert
+ * re-stage.  Every action that can drop a link checks this budget
+ * BEFORE touching anything and spends it as it acts.
+ */
+struct nv_rebar_churn_ent {
+    unsigned int domain;
+    u8 bus;
+    u8 devfn;
+};
+#define NV_REBAR_MAX_CHURN 16
+static struct nv_rebar_churn_ent g_nv_rebar_churn[NV_REBAR_MAX_CHURN];
+static int g_nv_rebar_nchurn;
+
+/*
+ * BOOT-19 EXPERIMENT KNOB - pure wave by default.  The deferred
+ * branch's pref repack (endpoint teardown + slot SBRs + kernel
+ * re-add under a moved root window) is the ONE common factor of
+ * every bind death since boot-13, and boot-18 proved it reaches
+ * bystanders: 0d died 0xabcdabdd with exactly ONE link generation
+ * (one-generation law falsified as the mechanism), and 08 - never
+ * touched, sharing only the PEX chip - died GSP-booter 0x1c ->
+ * "unexpected WPR2 already up".  The SBR'd 0b:00/0b:10 links sit
+ * retrained at 2.5GT/s: boot-10's "re-add without a true
+ * fundamental reset" signature, now visible as an electrical fact.
+ * Until the poison is pinned, the repack stays OFF and deferred
+ * rows fail closed WITHOUT any teardown.  Re-arm with
+ * nv_rebar_deferred_repack=1 at insmod.
+ */
+static bool nv_rebar_deferred_repack;
+module_param(nv_rebar_deferred_repack, bool, 0444);
+
+/*
+ * BOOT-25 PURE-GROW KNOB (target MiB, 0 = OFF).  Deferred rows (the
+ * 0b cascade's two 64M endpoints) normally fail closed at boot
+ * geometry because every removal-based growth of that cascade is
+ * provably lethal (boot-20 law).  With this set, verify_and_repair
+ * instead grows those branches with PREF-side config writes ONLY -
+ * no removal, no rescan, no SBR, zero churn budget - parking both
+ * endpoints, moving the chain's pref windows, and re-placing them at
+ * this target size.  Any mid-sequence failure unwinds config-only to
+ * boot geometry and the rows fail closed as before.  One write class
+ * never yet executed on this fabric; OFF keeps boot-21 semantics.
+ */
+static unsigned int nv_rebar_pure_grow_mb;
+module_param(nv_rebar_pure_grow_mb, uint, 0444);
+
+static bool nv_rebar_churn_used(unsigned int domain, u8 bus, u8 devfn)
+{
+    int i;
+
+    for (i = 0; i < g_nv_rebar_nchurn; i++) {
+        if (g_nv_rebar_churn[i].domain == domain &&
+            g_nv_rebar_churn[i].bus == bus &&
+            g_nv_rebar_churn[i].devfn == devfn)
+            return true;
+    }
+    return false;
+}
+
+static void nv_rebar_churn_spend(unsigned int domain, u8 bus, u8 devfn)
+{
+    if (nv_rebar_churn_used(domain, bus, devfn))
+        return;
+    if (g_nv_rebar_nchurn >= NV_REBAR_MAX_CHURN) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: churn table FULL - a second link generation may slip through!\n");
+        return;
+    }
+    g_nv_rebar_churn[g_nv_rebar_nchurn].domain = domain;
+    g_nv_rebar_churn[g_nv_rebar_nchurn].bus = bus;
+    g_nv_rebar_churn[g_nv_rebar_nchurn].devfn = devfn;
+    g_nv_rebar_nchurn++;
+}
+
+/* True if any plan endpoint below br's secondary bus already spent. */
+static bool nv_rebar_churned_under(const struct nv_rebar_plan *plan,
+                                   int nplan, struct pci_dev *br)
+{
+    struct pci_bus *sub = br->subordinate;
+    int i;
+
+    if (sub == NULL)
+        return false;
+    for (i = 0; i < nplan; i++) {
+        if (plan[i].domain == pci_domain_nr(sub) &&
+            plan[i].bus >= sub->number &&
+            plan[i].bus <= sub->busn_res.end &&
+            nv_rebar_churn_used(plan[i].domain, plan[i].bus,
+                                plan[i].devfn))
+            return true;
+    }
+    return false;
+}
+
+/* Spend the generation of every plan endpoint below br. */
+static void nv_rebar_churn_under(const struct nv_rebar_plan *plan,
+                                 int nplan, struct pci_dev *br)
+{
+    struct pci_bus *sub = br->subordinate;
+    int i;
+
+    if (sub == NULL)
+        return;
+    for (i = 0; i < nplan; i++) {
+        if (plan[i].domain == pci_domain_nr(sub) &&
+            plan[i].bus >= sub->number &&
+            plan[i].bus <= sub->busn_res.end)
+            nv_rebar_churn_spend(plan[i].domain, plan[i].bus,
+                                 plan[i].devfn);
+    }
+}
 static int g_nv_rebar_nocc;
 
 static int nv_rebar_occ_cmp(const void *a, const void *b)
@@ -1371,6 +1516,50 @@ static int nv_rebar_occ_cmp(const void *a, const void *b)
     const struct nv_rebar_occ *y = b;
 
     return (x->s > y->s) - (x->s < y->s);
+}
+
+static bool nv_rebar_occ_excluded(struct pci_dev *dev)
+{
+    int i;
+
+    for (i = 0; i < g_nv_rebar_nexcl; i++) {
+        if (g_nv_rebar_occ_excl[i] == dev)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * What a bridge's own window REGISTERS decode right now.  The resource
+ * tree lies after surgery (released struct, live registers - this
+ * fabric's proven alias-crash mechanism), so emptiness of a cleared
+ * window may only be believed when the registers agree.
+ */
+static bool nv_rebar_win_hw_decodes(struct pci_dev *br, int idx, u64 *s,
+                                    u64 *e)
+{
+    bool pref = !!(br->resource[idx].flags & IORESOURCE_PREFETCH);
+    u16 b16 = 0, l16 = 0;
+    u32 bu = 0, lu = 0;
+
+    if (pref) {
+        pci_read_config_word(br, PCI_PREF_MEMORY_BASE, &b16);
+        pci_read_config_word(br, PCI_PREF_MEMORY_LIMIT, &l16);
+        if ((b16 & PCI_PREF_RANGE_TYPE_64) &&
+            ((b16 | l16) & 0xfff0)) {
+            pci_read_config_dword(br, PCI_PREF_BASE_UPPER32, &bu);
+            pci_read_config_dword(br, PCI_PREF_LIMIT_UPPER32, &lu);
+        }
+    } else {
+        pci_read_config_word(br, PCI_MEMORY_BASE, &b16);
+        pci_read_config_word(br, PCI_MEMORY_LIMIT, &l16);
+    }
+    if ((l16 & 0xfff0) <= (b16 & 0xfff0))
+        return false;   /* inverted limit: window decodes nothing */
+
+    *s = ((u64)bu << 32) | ((u64)(b16 & 0xfff0) << 16);
+    *e = ((u64)lu << 32) | ((u64)(l16 & 0xfff0) << 16) | 0xfffff;
+    return true;
 }
 
 /*
@@ -1400,6 +1589,207 @@ static int g_nv_rebar_nghosts;
 static bool nv_rebar_pool_active;
 static u64 nv_rebar_pool_lo, nv_rebar_pool_hi;
 
+/*
+ * Verified-BAR pins.  The kernel's own window re-allocation during a
+ * rescan sees only resources INSERTED in the tree: placed endpoint
+ * BARs are not, so a kernel side-effect window grow happily covered
+ * the verified 05 BAR1 at 4200000000 while re-adding the 0d subtree
+ * (boot-13's alias, whose cleanup cost 05 the device entirely).
+ * After each verified placement, claim the range with a dummy
+ * resource so kernel-side allocation treats it as occupied for the
+ * rest of the load.  Pins are never removed: verified geometry is
+ * kept geometry (revert preserves it; nothing legitimately reclaims
+ * it while the module is loaded).
+ */
+struct nv_rebar_pin {
+    struct resource res;
+    bool used;
+    u16 dom;
+    u16 bus;
+    u8  devfn;
+};
+static struct nv_rebar_pin g_nv_rebar_pins[16];
+
+static void nv_rebar_pin_bar1(struct pci_dev *gpu)
+{
+    struct nv_rebar_pin *pin = NULL;
+    u64 s, e;
+    int i;
+
+    if (!(pci_resource_flags(gpu, NV_GPU_BAR1) & IORESOURCE_MEM))
+        return;
+    s = (u64)pci_resource_start(gpu, NV_GPU_BAR1);
+    e = s + (u64)pci_resource_len(gpu, NV_GPU_BAR1) - 1;
+    if (s == 0)
+        return;
+
+    for (i = 0; i < ARRAY_SIZE(g_nv_rebar_pins); i++) {
+        if (g_nv_rebar_pins[i].used &&
+            g_nv_rebar_pins[i].res.start == (resource_size_t)s)
+            return;                       /* already claimed */
+        if (!g_nv_rebar_pins[i].used && pin == NULL)
+            pin = &g_nv_rebar_pins[i];
+    }
+    if (pin == NULL)
+        return;
+
+    memset(&pin->res, 0, sizeof(pin->res));
+    pin->res.name = "dynbar1 verified BAR1";
+    pin->res.flags = IORESOURCE_MEM | IORESOURCE_PREFETCH;
+    pin->res.start = (resource_size_t)s;
+    pin->res.end = (resource_size_t)e;
+    if (insert_resource(&iomem_resource, &pin->res) != 0)
+        return;                           /* occupied elsewhere: fine */
+    pin->used = true;
+    pin->dom = (u16)pci_domain_nr(gpu->bus);
+    pin->bus = (u16)gpu->bus->number;
+    pin->devfn = gpu->devfn;
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: pin: %s BAR1 [%llx-%llx] claimed against kernel reallocation.\n",
+        pci_name(gpu), s, e);
+}
+
+/* Does a live pin belong to this device at exactly this range? */
+static bool nv_rebar_pin_holds(struct pci_dev *dev, u64 s)
+{
+    int i;
+
+    if (s == 0)
+        return false;
+    for (i = 0; i < ARRAY_SIZE(g_nv_rebar_pins); i++) {
+        if (g_nv_rebar_pins[i].used &&
+            g_nv_rebar_pins[i].dom == (u16)pci_domain_nr(dev->bus) &&
+            g_nv_rebar_pins[i].bus == (u16)dev->bus->number &&
+            g_nv_rebar_pins[i].devfn == dev->devfn &&
+            (u64)g_nv_rebar_pins[i].res.start == s)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * De-power a BAR1 decode.  Only ever called for UNBOUND devices on
+ * serialized pass paths: writing zeros to the BAR pair (lo/hi of the
+ * 64-bit BAR) plus the resource entry ends a live alias without any
+ * reset or bridge surgery.
+ */
+static void nv_rebar_zero_bar1(struct pci_dev *dev, u64 s, u64 e)
+{
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: %s BAR1 [%llx-%llx] zeroed - interloper de-powered, its row fails closed at geometry.\n",
+        pci_name(dev), s, e);
+    /* GPU BAR0 is 32-bit: BAR1 pair at +4/+8 (was off by one slot) */
+    pci_write_config_dword(dev, PCI_BASE_ADDRESS_0 + 4, 0);
+    pci_write_config_dword(dev, PCI_BASE_ADDRESS_0 + 8, 0);
+    dev->resource[NV_GPU_BAR1].start = 0;
+    dev->resource[NV_GPU_BAR1].end = 0;
+    dev->resource[NV_GPU_BAR1].flags |= IORESOURCE_UNSET;
+}
+
+/*
+ * A re-staged device must be free to CLAIM its own BAR again on the
+ * rescan: the kernel's assignment walk refuses ranges our pin holds
+ * and would re-add the device with an UNSET BAR.  Unpin, restage,
+ * and let the verify path re-pin if it lands verified.
+ */
+static void nv_rebar_unpin_bar1(struct pci_dev *gpu)
+{
+    u64 s = (u64)pci_resource_start(gpu, NV_GPU_BAR1);
+    u64 e = s + (u64)pci_resource_len(gpu, NV_GPU_BAR1) - 1;
+    int i;
+
+    if (s == 0)
+        return;
+    for (i = 0; i < ARRAY_SIZE(g_nv_rebar_pins); i++) {
+        struct resource *pr = &g_nv_rebar_pins[i].res;
+
+        if (!g_nv_rebar_pins[i].used)
+            continue;
+        if ((u64)pr->start != s || (u64)pr->end != e)
+            continue;
+        release_resource(pr);
+        g_nv_rebar_pins[i].used = false;
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: pin: released claim at [%llx-%llx] for re-stage of %s.\n",
+            s, e, pci_name(gpu));
+        memset(pr, 0, sizeof(*pr));
+    }
+}
+
+/*
+ * A pin's tree parent is the bridge window containing it: removing
+ * that bridge would free the parent under the pin.  Release any pins
+ * under the doomed bridge's own window ranges first.
+ */
+static void nv_rebar_unpin_under_bridge(struct pci_dev *br)
+{
+    int i, k;
+
+    for (i = 0; i < ARRAY_SIZE(g_nv_rebar_pins); i++) {
+        struct resource *pr = &g_nv_rebar_pins[i].res;
+
+        if (!g_nv_rebar_pins[i].used)
+            continue;
+        for (k = PCI_BRIDGE_RESOURCES; k < PCI_NUM_RESOURCES; k++) {
+            struct resource *w = &br->resource[k];
+
+            if (resource_size(w) == 0)
+                continue;
+            if ((u64)pr->start >= (u64)w->start &&
+                (u64)pr->end <= (u64)w->end) {
+                release_resource(pr);
+                g_nv_rebar_pins[i].used = false;
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: pin: released claim at [%llx-%llx] under removed bridge %s.\n",
+                    (u64)pr->start, (u64)pr->end, pci_name(br));
+                memset(pr, 0, sizeof(*pr));
+                break;
+            }
+        }
+    }
+}
+
+struct nv_rebar_memchk { bool bad; };
+
+static int nv_rebar_memchk_fn(struct pci_dev *dev, void *data)
+{
+    struct nv_rebar_memchk *m = data;
+    int i;
+
+    if (dev->subordinate != NULL)
+        return 0;
+    for (i = 0; i < PCI_STD_NUM_BARS; i++) {
+        struct resource *r = &dev->resource[i];
+
+        if (!(r->flags & IORESOURCE_MEM) ||
+            (r->flags & IORESOURCE_PREFETCH) ||
+            (r->flags & IORESOURCE_WINDOW) ||
+            resource_size(r) == 0)
+            continue;
+        if ((r->flags & IORESOURCE_UNSET) || r->start == 0) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: mem-side unhealthy: %s BAR%d %pR unplaced.\n",
+                pci_name(dev), i, r);
+            m->bad = true;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* True when every live endpoint under br already has its 32-bit mem
+ * BARs placed - the state the kernel's own boot enumeration
+ * produces every single boot. */
+static bool nv_rebar_side_mem_healthy(struct pci_dev *br)
+{
+    struct nv_rebar_memchk m = { .bad = false };
+
+    if (br->subordinate == NULL)
+        return true;
+    pci_walk_bus(br->subordinate, nv_rebar_memchk_fn, &m);
+    return !m.bad;
+}
+
 static void nv_rebar_collect_occupied(unsigned int domain)
 {
     struct pci_dev *dev = NULL;
@@ -1413,6 +1803,8 @@ static void nv_rebar_collect_occupied(unsigned int domain)
             struct resource *r = &dev->resource[i];
 
             if (g_nv_rebar_nocc >= NV_REBAR_MAX_OCC)
+                break;
+            if (nv_rebar_occ_excluded(dev))
                 break;
             /*
              * Placed endpoint resources occupy their range.  BRIDGE
@@ -1437,13 +1829,82 @@ static void nv_rebar_collect_occupied(unsigned int domain)
              * 256G host aperture. */
             if (resource_size(r) > SZ_512G)
                 continue;
-            if (r->flags & IORESOURCE_WINDOW) {
+            /* Window-slot test WITHOUT the WINDOW flag (see
+             * nv_rebar_win_overlaps): a kernel-reassigned bridge
+             * window invisible to occupancy is a hole a packer will
+             * happily place a sibling BAR into. */
+            if ((r->flags & IORESOURCE_WINDOW) ||
+                (dev->subordinate != NULL &&
+                 i >= PCI_BRIDGE_RESOURCES &&
+                 (r->flags & IORESOURCE_MEM) &&
+                 (r->flags & IORESOURCE_PREFETCH) &&
+                 r->start != 0)) {
+                /*
+                 * A window cleared to [0,0] in the resource tree
+                 * decodes nothing only if its registers agree.  Boot
+                 * deaths prove struct-released-but-register-live
+                 * windows exist on this fabric, so consult the
+                 * bridge registers and record the HW range when the
+                 * window still decodes.  (The size-1 [0,0] artifact
+                 * otherwise also anchors the repair-side union at
+                 * address 0.)
+                 */
+                if ((r->start == 0) && (r->end == 0)) {
+                    u64 hs, he;
+
+                    if (!nv_rebar_win_hw_decodes(dev, i, &hs, &he))
+                        continue;   /* cleared in tree AND registers */
+                    g_nv_rebar_occs[g_nv_rebar_nocc].s = hs;
+                    g_nv_rebar_occs[g_nv_rebar_nocc].e = he;
+                    g_nv_rebar_nocc++;
+                    continue;
+                }
                 g_nv_rebar_occs[g_nv_rebar_nocc].s = r->start;
                 g_nv_rebar_occs[g_nv_rebar_nocc].e = r->end;
                 g_nv_rebar_nocc++;
                 continue;
             }
+            /*
+             * Endpoint BAR truth from the CONFIG REGISTERS, not the
+             * resource entry.  Boot-13: the module's own packer gave
+             * 0d the 8G slot 4200000000 while 05 decoded there - a
+             * live-verified GPU was invisible to find_gap because
+             * occupancy trusted the resource entry (parent/UNSET
+             * bookkeeping lags every config-level write this module
+             * and the resize path perform).  Base from config, size
+             * from the trusted resource entry: no sizing writes, so
+             * bound GPUs are untouched.
+             */
+            if (dev->hdr_type == PCI_HEADER_TYPE_NORMAL &&
+                dev->subordinate == NULL && i < PCI_STD_NUM_BARS &&
+                !dev->is_virtfn) {
+                u32 lo = 0, hi = 0;
+                u64 base = 0, sz = (u64)resource_size(r);
+
+                pci_read_config_dword(dev, PCI_BASE_ADDRESS_0 + 4 * i,
+                                      &lo);
+                if ((lo != 0) && (lo != 0xffffffff) && !(lo & 0x1)) {
+                    base = lo & PCI_BASE_ADDRESS_MEM_MASK;
+                    if ((lo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) ==
+                        PCI_BASE_ADDRESS_MEM_TYPE_64 &&
+                        (i + 1) < PCI_STD_NUM_BARS) {
+                        pci_read_config_dword(
+                            dev, PCI_BASE_ADDRESS_0 + 4 * (i + 1),
+                            &hi);
+                        base |= (u64)hi << 32;
+                    }
+                }
+                if ((base != 0) && (sz != 0) &&
+                    g_nv_rebar_nocc < NV_REBAR_MAX_OCC) {
+                    g_nv_rebar_occs[g_nv_rebar_nocc].s = base;
+                    g_nv_rebar_occs[g_nv_rebar_nocc].e = base + sz - 1;
+                    g_nv_rebar_nocc++;
+                    continue;
+                }
+            }
             if (r->parent && !(r->flags & IORESOURCE_UNSET)) {
+                if ((r->start == 0) && (r->end == 0))
+                    continue;   /* cleared ghost: decodes nothing */
                 g_nv_rebar_occs[g_nv_rebar_nocc].s = r->start;
                 g_nv_rebar_occs[g_nv_rebar_nocc].e = r->end;
                 g_nv_rebar_nocc++;
@@ -1621,12 +2082,16 @@ static bool nv_rebar_win_overlaps(u64 s, u64 e, bool pref,
             struct resource *r = &dev->resource[i];
             bool rpref = !!(r->flags & IORESOURCE_PREFETCH);
 
-            if (!(r->flags & IORESOURCE_MEM) ||
-                !(r->flags & IORESOURCE_WINDOW))
+            /* NO IORESOURCE_WINDOW demand: boot-13/15 proved
+             * kernel-reassigned bridge windows lack it, and a guard
+             * blind to those windows is how the 4a065fffff straddles
+             * were written over verified subtrees.  Index range +
+             * MEM + placed is the honest window test here. */
+            if (!(r->flags & IORESOURCE_MEM))
                 continue;
             if (rpref != pref)
                 continue;
-            if (resource_size(r) == 0)
+            if (resource_size(r) == 0 || r->start == 0)
                 continue;
             if (r->flags & IORESOURCE_UNSET) {
                 u16 b16 = 0, l16 = 0;
@@ -2004,6 +2469,18 @@ static int nv_rebar_repair_side(struct pci_dev *leaf, bool pref, u64 size,
         u64 try_lo = ap_lo;
         int attempt, k;
 
+        /*
+         * The chain's own windows are what this repair grows; they
+         * must not occupy the aperture against find_gap (boot-5:
+         * kernel-repacked 00:01.0 window [4016000000-7e271fffff]
+         * alone "occupied" 248G and starved the search).  They stay
+         * policed by the union/feasibility dry-run below.
+         */
+        for (i = 0; i < nchain; i++)
+            g_nv_rebar_occ_excl[i] = chain[i];
+        g_nv_rebar_nexcl = nchain;
+        nv_rebar_collect_occupied(pci_domain_nr(leaf->bus));
+
         gap = 0;
         for (attempt = 0; attempt < 64; attempt++) {
             u64 cand = nv_rebar_find_gap(try_lo, ap_hi, size, align);
@@ -2029,9 +2506,15 @@ static int nv_rebar_repair_side(struct pci_dev *leaf, bool pref, u64 size,
                  * A programmed window is NEVER relocated, tree state
                  * or not (UNSET included - surgery sets it while the
                  * registers decode): only empty windows take the
-                 * bare gap.
+                 * bare gap.  A cleared surgery ghost [0,0] counts as
+                 * empty too: its size-1 artifact would otherwise
+                 * anchor the union at address 0 (the kernel's own
+                 * overlap math treats [0,0] as nothing; nv_rebar_-
+                 * cov_check has known this since the attempt-#17
+                 * journal, the gap loop did not).
                  */
                 if ((resource_size(r) == 0) ||
+                    ((r->start == 0) && (r->end == 0)) ||
                     !(r->flags & IORESOURCE_MEM)) {
                     us[k] = cand;
                     ue[k] = cand + size - 1;
@@ -2064,12 +2547,17 @@ static int nv_rebar_repair_side(struct pci_dev *leaf, bool pref, u64 size,
         }
 
         if (gap == 0) {
+            g_nv_rebar_nexcl = 0;
             nv_printf(NV_DBG_ERRORS,
                 "NVRM: rebar: no placeable %llx-byte gap for %s (%s) ap [%llx-%llx] occ %d\n",
                 size, pci_name(leaf), pref ? "pref" : "mem",
                 ap_lo, ap_hi, g_nv_rebar_nocc);
             return -ENOSPC;
         }
+
+        /* find_gap is done; the chain windows go back under occupancy
+         * policing for everything downstream. */
+        g_nv_rebar_nexcl = 0;
 
         /* Commit the validated ranges top-down (chain top first). */
         for (i = nchain - 1, k = 0; i >= 0; i--, k++) {
@@ -2317,7 +2805,7 @@ static void nv_rebar_clear_side(struct pci_dev *br, bool pref)
     r->start = 0;
     r->end = 0;
     r->flags = IORESOURCE_MEM | (pref ? IORESOURCE_PREFETCH : 0) |
-               IORESOURCE_WINDOW;
+               IORESOURCE_WINDOW | IORESOURCE_UNSET;
     /* inverted (limit < base) stops the bridge decoding this side */
     nv_rebar_wr_win_hw(br, 0xfffffff0, 0, pref);
 }
@@ -2764,6 +3252,152 @@ static void nv_rebar_snapshot_side(struct pci_bus *bus, bool pref,
 }
 
 /*
+ * Slot reset law (boot-7b/9 poison, boot-10 cure): endpoints re-added
+ * onto a bus whose bridge never went down keep whatever state the cfg
+ * churn left inside the GPU, and RM's first MMUTest reads it back
+ * bit-flipped (0xabcdabcd -> 0xabcdabdd).  EVERY clean re-add this
+ * project has produced (branch-removal waves, boot-7e's chain
+ * removal, boot-10's 2-GPU pass) came with link-down-then-up =
+ * fundamental-reset semantics.  A repack removes endpoints from LIVE
+ * leaf buses, so reset them explicitly: SBR every slot-parent bridge
+ * (a bridge whose secondary bus carries no further bridges) under the
+ * repacked subtree, after the removals and before the rescan.  The
+ * repacked endpoints only - healthy placed GPUs are outside the
+ * subtree, and the repack root is branch-local for deferred plans.
+ */
+static void nv_rebar_reset_slot_bridges(struct pci_bus *bus)
+{
+    struct pci_bus *child;
+
+    list_for_each_entry(child, &bus->children, node) {
+        if (!list_empty(&child->children)) {
+            nv_rebar_reset_slot_bridges(child);
+            continue;
+        }
+        if (child->self != NULL) {
+            struct pci_dev *br = child->self;
+            u16 bc = 0;
+
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: slot reset: SBR %s before re-enumerating bus %02x\n",
+                pci_name(br), child->number);
+            pci_read_config_word(br, PCI_BRIDGE_CONTROL, &bc);
+            pci_write_config_word(br, PCI_BRIDGE_CONTROL, bc | 0x0040);
+            msleep(250);
+            pci_write_config_word(br, PCI_BRIDGE_CONTROL, bc);
+            msleep(1500);
+        }
+    }
+}
+
+/*
+ * Grow the deferred branch DSP's window into the SIBLING-SAFE slack
+ * of its parent (chain) window, so the deferred repack always finds
+ * fits_now and Phase A never relocates the root window itself.
+ * Boot-11 lesson: with a 96M branch pool, Phase A grew the 02:08
+ * window to [4022000000-4a065fffff] - straight over the sibling
+ * 02:00 branch window and the verified 05 BAR parked at
+ * 4a00000000 - before the packer's occupancy check refused with
+ * ENOSPC (the refusal was clean; the design was not).
+ * Boundaries are the OTHER bridges' windows inside the parent's
+ * range: placed BARs live inside their own DSP window and are
+ * covered by it, and ancestors are containers, not siblings.
+ * Growing a window only ADDS territory, so the subtree's live BARs
+ * stay covered throughout - no endpoint teardown is needed first.
+ */
+static bool nv_rebar_bridge_under(struct pci_dev *br, struct pci_dev *anc)
+{
+    struct pci_bus *b;
+
+    if (br == NULL || anc == NULL)
+        return false;
+    for (b = br->bus; b != NULL; b = b->parent)
+        if (b->self == anc)
+            return true;
+    return false;
+}
+
+static void nv_rebar_grow_branch_slack(struct pci_dev *dsp, bool pref)
+{
+    struct pci_dev *parent = dsp->bus ? dsp->bus->self : NULL;
+    int pidx = parent ? nv_rebar_win_idx(parent, pref) : -1;
+    int ridx = nv_rebar_win_idx(dsp, pref);
+    struct resource *pw, *rw;
+    u64 gl, gh, cur_s, cur_e;
+    struct pci_dev *br2 = NULL;
+
+    if (parent == NULL || pidx < 0 || ridx < 0) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s slack pre-grow INERT: parent=%s pidx=%d ridx=%d.\n",
+            pci_name(dsp), parent ? pci_name(parent) : "NONE", pidx, ridx);
+        return;
+    }
+    pw = &parent->resource[pidx];
+    rw = &dsp->resource[ridx];
+    /* NOT IORESOURCE_WINDOW: boot-13 proved windows the KERNEL
+     * (re)assigned come without it (02:08 read flags 0x102201) -
+     * demanding it made the pre-grow inert on exactly its intended
+     * subject.  start+size+UNSET are the honest placement checks. */
+    if (resource_size(pw) == 0 || (pw->flags & IORESOURCE_UNSET) ||
+        resource_size(rw) == 0 || rw->start == 0 ||
+        (rw->flags & IORESOURCE_UNSET)) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s slack pre-grow INERT: pw %pR flags %lx rw %pR flags %lx.\n",
+            pci_name(dsp), pw, (unsigned long)pw->flags, rw,
+            (unsigned long)rw->flags);
+        return;
+    }
+
+    gl = pw->start;
+    gh = pw->end;
+    cur_s = rw->start;
+    cur_e = rw->end;
+
+    for_each_pci_dev(br2) {
+        struct resource *w;
+        int idx;
+
+        if (br2 == dsp || nv_rebar_bridge_under(br2, dsp) ||
+            nv_rebar_bridge_under(dsp, br2))
+            continue;                       /* subtree member or ancestor */
+        idx = nv_rebar_win_idx(br2, pref);
+        if (idx < 0)
+            continue;
+        w = &br2->resource[idx];
+        /* Same lesson as the entry guard: kernel-reassigned windows
+         * can lack IORESOURCE_WINDOW, and a MISSED boundary here is
+         * a TRAMPLED sibling - judge placement by address only. */
+        if (resource_size(w) == 0 || w->start == 0 ||
+            (w->flags & IORESOURCE_UNSET))
+            continue;
+        if (w->start < pw->start || w->end > pw->end)
+            continue;                       /* outside the pool */
+        if (w->end < cur_s && w->end + 1 > gl)
+            gl = w->end + 1;
+        else if (w->start > cur_e && w->start - 1 < gh)
+            gh = w->start - 1;
+    }
+    /* 1 MB window granularity */
+    gl &= ~((u64)SZ_1M - 1);
+    gh |= (SZ_1M - 1);
+
+    if (gl == cur_s && gh == cur_e) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s branch window already at sibling slack [%llx-%llx].\n",
+            pci_name(dsp), cur_s, cur_e);
+        return;
+    }
+
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: pre-growing %s pref window into branch slack [%llx-%llx] (%llx MB)\n",
+        pci_name(dsp), gl, gh, (gh - gl + 1) >> 20);
+    if (nv_rebar_set_win(dsp, ridx, gl, gh, pw, pref) != 0)
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s slack pre-grow refused - repack will fall back to its own sizing.\n",
+            pci_name(dsp));
+}
+
+/*
  * Rebuild one side's windows under root and rescan its subtree.
  *
  * Three phases, in this order:
@@ -2779,6 +3413,82 @@ static void nv_rebar_snapshot_side(struct pci_bus *bus, bool pref,
  *     rolls every committed window back to its pre-teardown range.
  * Returns 0 when the subtree was repacked.
  */
+/*
+ * Rebuild with patience.  SBR'd links on this fabric retrain on
+ * their own schedule: boot-14 lost BOTH deferred endpoints to a
+ * single rescan run ~1 s after their slot SBRs, while a presence
+ * round minutes later found them with one rescan.  Rescan UNTIL
+ * every plan endpoint under this root's bus range is present.
+ * In-place rescans do not touch links, so they are always legal;
+ * bridge-removing escalations are NOT (boot-17 law): every
+ * endpoint below has already spent its one link generation with
+ * the SBRs that opened this rebuild, and a second one produced
+ * the 0xabcdabdd bind poison every single time it was attempted.
+ * An endpoint still absent here fails its row closed - no lever.
+ */
+static void nv_rebar_rebuild_subtree(struct pci_bus *bus,
+                                     struct pci_dev *root,
+                                     const struct nv_rebar_plan *plan,
+                                     int nplan)
+{
+    int round, j;
+
+    for (round = 0; round < 10; round++) {
+        bool missing = false;
+
+        pci_rescan_bus(bus);
+        msleep(1500);
+        for (j = 0; j < nplan; j++) {
+            struct pci_dev *f;
+
+            if (plan[j].domain != pci_domain_nr(bus))
+                continue;
+            if (plan[j].bus < bus->number ||
+                plan[j].bus > bus->busn_res.end)
+                continue;               /* not in this subtree */
+            f = pci_get_domain_bus_and_slot(plan[j].domain,
+                                            plan[j].bus,
+                                            plan[j].devfn);
+            if (f != NULL) {
+                pci_dev_put(f);
+                continue;
+            }
+            missing = true;
+        }
+        if (!missing) {
+            if (round > 0)
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: repack rebuild: subtree present after %d rounds.\n",
+                    round + 1);
+            return;
+        }
+        msleep(2000);
+    }
+
+    /* Still missing: name them, spend nothing further. */
+    for (j = 0; j < nplan; j++) {
+        struct pci_dev *f;
+
+        if (plan[j].domain != pci_domain_nr(bus))
+            continue;
+        if (plan[j].bus < bus->number ||
+            plan[j].bus > bus->busn_res.end)
+            continue;
+        f = pci_get_domain_bus_and_slot(plan[j].domain,
+                                        plan[j].bus,
+                                        plan[j].devfn);
+        if (f != NULL) {
+            pci_dev_put(f);
+            continue;
+        }
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: repack rebuild: %04x:%02x:%02x.%x still absent under %s - no second link generation (link-death law): row fails closed.\n",
+            plan[j].domain, plan[j].bus,
+            PCI_SLOT(plan[j].devfn), PCI_FUNC(plan[j].devfn),
+            pci_name(root));
+    }
+}
+
 static int nv_rebar_repack_side(struct pci_dev *gpu, struct pci_dev *root,
                                 bool pref,
                                 const struct nv_rebar_plan *plan, int nplan)
@@ -2797,6 +3507,28 @@ static int nv_rebar_repack_side(struct pci_dev *gpu, struct pci_dev *root,
     if (bus == NULL)
         return -ENODEV;
 
+    /*
+     * MEM SIDE NEVER.  Four machine deaths (#37, arm47c-era, boot-4
+     * group pass, boot-6 verify) all end at a mem-side window being
+     * rewritten on this fabric; boot-6's was the loudest: the 670M
+     * mem window committed on 00:01.0 spanned the ROOT COMPLEX's own
+     * NVMe (80000000) and onboard NIC (80180000) BARs - bridge
+     * windows that overlap placed root devices eat their traffic -
+     * and the box died seconds later with the classic #22 signature.
+     * Note nv_rebar_win_overlaps polices bridge windows only, NOT
+     * endpoint BARs, so a mem window of ANY width here can silently
+     * cover a root device.  Mem-side needs are refused globally;
+     * callers treat that as "not repacked" and fall back to pref
+     * repair / demote.  The module has never needed a mem repack to
+     * succeed; it has needed them refused four times.
+     */
+    if (!pref) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s mem side under %s NOT repacked: mem surgery forbidden (see boot-6; caller will demote).\n",
+            pci_name(gpu), pci_name(root));
+        return -EOPNOTSUPP;
+    }
+
     need = nv_rebar_side_demand(bus, pref, plan, nplan, &align, 0);
     if (need == 0)
         return 0;
@@ -2811,6 +3543,22 @@ static int nv_rebar_repack_side(struct pci_dev *gpu, struct pci_dev *root,
     if (ridx < 0)
         return -ENODEV;
     rootw = &root->resource[ridx];
+
+    /*
+     * ONE link generation per endpoint per load (boot-17 law): the
+     * repack SBRs every slot bridge in its subtree, so it may run
+     * only while NO plan endpoint below has spent its generation.
+     * boot-17's 0d got perfect geometry from a SECOND generation and
+     * still died at bind 0xabcdabdd; the row that needs a second
+     * repack simply fails closed - the first generation was already
+     * the branch's whole lot.
+     */
+    if (nv_rebar_churned_under(plan, nplan, root)) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: second repack generation under %s refused - endpoints there already spent their one link reset this load (link-death law): row fails closed.\n",
+            pci_name(root));
+        return -EBUSY;
+    }
 
     fits_now = nv_rebar_fits(rootw->start, rootw->end,
                              need + SZ_1M, align);
@@ -2865,34 +3613,88 @@ static int nv_rebar_repack_side(struct pci_dev *gpu, struct pci_dev *root,
     nv_rebar_snapshot_side(bus, pref, ows, &nold, 0);
     nv_rebar_ghost_bus(bus, plan, nplan, 0);
     nv_rebar_remove_bus_endpoints(bus, 0);
+    nv_rebar_reset_slot_bridges(bus);
+    /* this repack IS the one link generation of everything below */
+    nv_rebar_churn_under(plan, nplan, root);
     nv_rebar_clear_bus_side(bus, pref, 0);
     nv_rebar_collect_occupied(pci_domain_nr(root->bus));
 
     if (!fits_now) {
-        /* the root itself may move: its subtree is down already */
-        ret = nv_rebar_repair_side(root, pref, need + SZ_1M, align);
-        if (ret != 0)
+        /*
+         * ROOT MOVE, NEVER UNION GROW (boot-11/15 law): growing the
+         * root toward a far gap produced [4016000000-4a065fffff],
+         * straddling the verified 02:00/02:04 windows both times.
+         * The subtree is down and its side windows cleared, so a
+         * MOVE of the root window inside the parent pool is legal
+         * exactly where a grow is not.
+         *
+         * DEMAND-PACKED MOVE (boot-17 law): boot-17 sized its gap
+         * from `need` - an ALIGNMENT-BLIND sum - moved the root to
+         * [4602000000-4a07ffffff], and only then let the packer
+         * (which aligns every BAR to its own size) discover the
+         * plan needs ~32G: -ENOSPC AFTER the teardown, burning the
+         * branch's single link generation for nothing.  So: pack
+         * the parent pool FIRST, with the pool filter on the OLD
+         * root bounds (our old occupants ignored, siblings and pins
+         * respected) and the chain's windows excluded from
+         * occupancy (boot-5 law).  The window then moves to exactly
+         * the packed extent - validated before anything is written.
+         */
+        struct resource *par = rootw->parent;
+        u64 r_s = rootw->start, r_e = rootw->end;
+        struct pci_dev *anc;
+
+        if (par == NULL)
+            par = nv_rebar_host_aperture(root, pref, rootw);
+        if (par == NULL) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: %s no parent pool for root move.\n",
+                pci_name(root));
+            nv_rebar_rebuild_subtree(bus, root, plan, nplan);
+            return -EINVAL;
+        }
+        g_nv_rebar_nexcl = 0;
+        for (anc = root; anc != NULL &&
+             g_nv_rebar_nexcl < NV_REBAR_MAX_CHAIN; anc = anc->bus->self)
+            g_nv_rebar_occ_excl[g_nv_rebar_nexcl++] = anc;
+        nv_rebar_pool_lo = r_s;
+        nv_rebar_pool_hi = r_e;
+        nv_rebar_pool_active = true;
+        nv_rebar_collect_occupied(pci_domain_nr(root->bus));
+        g_nv_rebar_nexcl = 0;
+
+        cur = (u64)par->start;
+        extent_lo = ~0ull;
+        nent = 0;
+        ret = nv_rebar_pack_walk(bus, pref, &cur, (u64)par->end,
+                                 plan, nplan, 0, ents, &nent,
+                                 &extent_lo);
+        nv_rebar_pool_active = false;
+        if (ret != 0 || nent == 0) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: no laterally-safe aligned layout for %s %s move in parent pool [%llx-%llx] (need %llx, pack %d) - endpoints restored, row fails closed.\n",
+                pci_name(root), pref ? "pref" : "mem",
+                (u64)par->start, (u64)par->end, need, ret);
+            nv_rebar_rebuild_subtree(bus, root, plan, nplan);
+            return ret ? ret : -ENOSPC;
+        }
+
+        ret = nv_rebar_set_win(root, ridx, extent_lo, cur - 1, par,
+                               pref);
+        if (ret != 0) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: %s root move to packed extent [%llx-%llx] refused (%d) - endpoints restored, row fails closed.\n",
+                pci_name(root), extent_lo, cur - 1, ret);
+            nv_rebar_rebuild_subtree(bus, root, plan, nplan);
             return ret;
+        }
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s root moved to packed extent [%llx-%llx] in parent pool [%llx-%llx] (%d windows).\n",
+            pci_name(root), extent_lo, cur - 1,
+            (u64)par->start, (u64)par->end, nent);
 
         lo = rootw->start;
         hi = rootw->end;
-        cur = lo;
-        extent_lo = ~0ull;
-        ret = nv_rebar_pack_walk(bus, pref, &cur, hi, plan, nplan,
-                                 0, ents, &nent, &extent_lo);
-        if (ret != 0) {
-            nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: repack PLAN for %s side under moved root %s failed (%d) "
-                "- pool [%llx-%llx] cannot hold it; no window was written.\n",
-                pref ? "pref" : "mem", pci_name(root), ret, lo, hi);
-            return ret;
-        }
-        if (nent == 0) {
-            nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: %s %s plan EMPTY after root move despite demand %llx.\n",
-                pci_name(root), pref ? "pref" : "mem", need);
-            return -ENOSPC;
-        }
     }
 
     nv_printf(NV_DBG_ERRORS,
@@ -2947,6 +3749,10 @@ static int nv_rebar_repack_side(struct pci_dev *gpu, struct pci_dev *root,
             nv_rebar_set_win(ents[i].dev, ents[i].idx,
                              ents[i].old_s, ents[i].old_e, pr, pref);
         }
+        /* Endpoints go back regardless of the rollback's own fate:
+         * a plan that died mid-commit must still leave the boot
+         * geometry re-enumerated, not a subtree of ghosts (boot-15). */
+        nv_rebar_rebuild_subtree(bus, root, plan, nplan);
         return ret;
     }
 
@@ -2978,7 +3784,7 @@ static int nv_rebar_repack_side(struct pci_dev *gpu, struct pci_dev *root,
     }
 
     msleep(500);
-    pci_rescan_bus(bus);
+    nv_rebar_rebuild_subtree(bus, root, plan, nplan);
     msleep(500);
     return 0;
 }
@@ -3050,11 +3856,29 @@ static int nv_rebar_repair_one(struct pci_dev *gpu, struct nv_rebar_ep *ep)
 static void nv_rebar_replace_endpoint(struct pci_dev *gpu)
 {
     struct pci_bus *bus = gpu->bus;
+    struct pci_dev *up = (bus && bus->self) ? pci_dev_get(bus->self) : NULL;
     unsigned slot = PCI_SLOT(gpu->devfn);
-    int fn;
+    struct pci_dev *found;
+    int fn, round;
 
     if (bus == NULL)
         return;
+
+    /* ONE link generation per load (boot-17 law): this function
+     * SBRs the endpoint's slot parent - the second such generation
+     * on a slot has poisoned the bind in every case observed. */
+    if (nv_rebar_churn_used(pci_domain_nr(bus), bus->number,
+                            gpu->devfn)) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s re-stage REFUSED - its single link generation is already spent this load (link-death law).\n",
+            pci_name(gpu));
+        return;
+    }
+    nv_rebar_churn_spend(pci_domain_nr(bus), bus->number, gpu->devfn);
+
+    /* The device must be free to re-claim its own BAR on the rescan:
+     * a lingering pin would make the kernel re-add it UNSET. */
+    nv_rebar_unpin_bar1(gpu);
 
     for (fn = 0; fn <= 7; fn++) {
         struct pci_dev *d = pci_get_slot(bus, PCI_DEVFN(slot, fn));
@@ -3065,8 +3889,48 @@ static void nv_rebar_replace_endpoint(struct pci_dev *gpu)
         pci_dev_put(d);
     }
     msleep(500);
-    pci_rescan_bus(bus);
-    msleep(500);
+
+    /* Slot-reset law (see nv_rebar_reset_slot_bridges): an endpoint
+     * re-added onto a bridge that never dropped keeps dirty GPU
+     * state and poisons its next bind (MMUTest 0xabcdabdd).  This is
+     * the OTHER no-reset re-add site - the generic re-stage used by
+     * repair and revert - so the slot parent gets the same SBR the
+     * repack path got. */
+    if (up != NULL) {
+        u16 bc = 0;
+
+        pci_read_config_word(up, PCI_BRIDGE_CONTROL, &bc);
+        pci_write_config_word(up, PCI_BRIDGE_CONTROL, bc | 0x0040);
+        msleep(250);
+        pci_write_config_word(up, PCI_BRIDGE_CONTROL, bc);
+        msleep(1500);
+        pci_dev_put(up);
+    }
+
+    /*
+     * Rescan UNTIL PRESENT: boot-13 lost 05:00.0 for the rest of the
+     * boot over a single pci_rescan_bus run ~2 s after the slot SBR,
+     * before this fabric's downstream port had retrained (a later
+     * presence round never covered it because the row was counted
+     * verified).  Rescan is idempotent; poll by BDF.
+     */
+    for (round = 0; round < 8; round++) {
+        pci_rescan_bus(bus);
+        msleep(1500);
+        found = pci_get_domain_bus_and_slot(pci_domain_nr(bus),
+                                            bus->number, gpu->devfn);
+        if (found != NULL) {
+            pci_dev_put(found);
+            break;
+        }
+        msleep(2000);
+    }
+    if (round == 8)
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: re-stage of %s: still absent after %d rescan rounds.\n",
+            pci_name(gpu), round);
+    else
+        msleep(500);
 }
 
 // ReBAR ctrl entry offset for BAR1, or -1.
@@ -3160,6 +4024,664 @@ static bool nv_rebar_geometry_ok(struct pci_dev *dev, int size_exp)
  * action in this pass stops: such devices need a power cycle, and
  * touching PCI further is what turns one lost GPU into several.
  */
+/*
+ * BOOT-25 pure-growth pass (knob nv_rebar_pure_grow_mb) for
+ * multi-endpoint branches.  The poison taxonomy proved the teardown+SBR storm lethal
+ * (boot-13..18, isolated boot-19) and boot-20 proved the cascade must
+ * never enter ANY removal wave (kernel nested-MEM sizing bug starves
+ * the leaf GPU's BAR0 on every re-add, restore included).  The one
+ * growth class never yet executed on this fabric is PREF-side pure
+ * config-space writes with no link event at all: no removals, no
+ * rescans, no SBRs, no endpoint replacement.  This pass decides it.
+ *
+ * Endpoints are UNBOUND and the whole row loop runs serialized under
+ * pci_lock_rescan_remove(); traffic is zero by construction.  The MEM
+ * side (BAR0s, audio, mem windows) is never touched - doctrine law.
+ *
+ * Choreography, per branch:
+ *   Phase 0  demand-pack two target-aligned blocks from the parent
+ *            window's free space (find_gap on fresh occupancy).
+ *   Phase 1  PARK each endpoint: save COMMAND + raw PREF BAR regs
+ *            (BAR1/BAR3/ROM) and their kernel resources; disable
+ *            decode; zero regs and resources; release from tree.
+ *   Phase 2  clear the chain PREF windows bottom-up, then re-write
+ *            them top-down at the new extent via nv_rebar_set_win
+ *            (feasibility + kernel-resource sync + HW write per
+ *            bridge, one range shared by the whole chain).
+ *   Phase 3  PLACE each endpoint: ensure ctrl == target, raw-write
+ *            the BAR pairs at the new bases (ROM relocated disabled),
+ *            re-attach kernel resources under their new parent
+ *            window, restore COMMAND.
+ *   Phase 4  read back everything; verify geometry and placement;
+ *            pin BAR1.  ANY failure unwinds strictly in reverse,
+ *            config-only, to the boot geometry and the row fails
+ *            closed - the boot-19 fail-closed discipline unchanged.
+ */
+struct nv_pg_ep {
+    struct pci_dev *gpu;
+    int row;                /* owning plan row (boot bar_sz[] capture) */
+    u16 cmd;
+    u32 bar1_lo, bar1_hi, bar3_lo, bar3_hi, rom;
+    int coff;               /* ReBAR ctrl offset, for ctrl restore */
+    u32 octrl;
+    bool rom_placed;
+    resource_size_t r1s, r1e, r1f;
+    resource_size_t r3s, r3e, r3f;
+    resource_size_t ros, roe, rof;
+    u64 nb1, nb3, nrom;
+    int st;                 /* 0 orig, 1 parked, 2 placed */
+};
+
+struct nv_pg_win {
+    struct pci_dev *br;
+    int idx;
+    u64 os, oe;             /* boot range (unwind target)             */
+    u64 ns, ne;             /* new range: intermediates span all blocks,
+                             * a leaf DSP covers only ITS endpoint's block -
+                             * lateral sibling windows alias (refused by
+                             * nv_rebar_win_overlaps). */
+    struct resource *parent;
+    int st;                 /* 0 orig, 1 cleared, 2 set(new) */
+};
+
+static void nv_pg_park_ep(struct nv_pg_ep *e)
+{
+    struct pci_dev *g = e->gpu;
+    struct resource *r;
+
+    pci_cfg_access_lock(g);
+    pci_read_config_word(g, PCI_COMMAND, &e->cmd);
+    pci_write_config_word(g, PCI_COMMAND,
+                          e->cmd & ~(u16)(PCI_COMMAND_MEMORY |
+                                          PCI_COMMAND_IO));
+    e->coff = nv_rebar_find_bar1_ctrl(g);
+    if (e->coff >= 0)
+        pci_read_config_dword(g, e->coff, &e->octrl);
+    pci_read_config_dword(g, PCI_BASE_ADDRESS_0 + 4, &e->bar1_lo);
+    pci_read_config_dword(g, PCI_BASE_ADDRESS_0 + 8, &e->bar1_hi);
+    pci_read_config_dword(g, PCI_BASE_ADDRESS_0 + 12, &e->bar3_lo);
+    pci_read_config_dword(g, PCI_BASE_ADDRESS_0 + 16, &e->bar3_hi);
+    pci_read_config_dword(g, PCI_ROM_ADDRESS, &e->rom);
+    /* GPU BAR0 is 32-bit: BAR1 pair lives at +4/+8, BAR3 pair at
+     * +12/+16 (boot-27 readback decode: +8/+12 hits BAR1_HI/BAR3_LO). */
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 4, 0);
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 8, 0);
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 12, 0);
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 16, 0);
+    /* a disabled ROM is not ours: it stays in the mem-side cluster */
+    if (e->rom_placed)
+        pci_write_config_dword(g, PCI_ROM_ADDRESS, 0);
+    pci_cfg_access_unlock(g);
+
+    r = &g->resource[NV_GPU_BAR1];
+    e->r1s = r->start; e->r1e = r->end; e->r1f = r->flags;
+    if (r->parent)
+        release_resource(r);
+    r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+
+    r = &g->resource[3];
+    e->r3s = r->start; e->r3e = r->end; e->r3f = r->flags;
+    if (r->parent)
+        release_resource(r);
+    r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+
+    r = &g->resource[PCI_ROM_RESOURCE];
+    e->ros = r->start; e->roe = r->end; e->rof = r->flags;
+    /* rom_placed decided at membership (enabled bit + record): do NOT
+     * re-derive here, the enabled test must not be lost. */
+    if (e->rom_placed) {
+        if (r->parent)
+            release_resource(r);
+        r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+    }
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: pure-grow: %s parked (BAR1 [%llx-%llx] cmd %04x).\n",
+        pci_name(g), (u64)e->r1s, (u64)e->r1e, e->cmd);
+    e->st = 1;
+}
+
+static void nv_pg_restore_ep(struct nv_pg_ep *e, struct resource *win)
+{
+    struct pci_dev *g = e->gpu;
+    struct resource *r;
+
+    /* ctrl FIRST: the saved BAR regs are sized for the boot ctrl. */
+    if (e->coff >= 0) {
+        pci_cfg_access_lock(g);
+        pci_write_config_dword(g, e->coff, e->octrl);
+        pci_cfg_access_unlock(g);
+    }
+    pci_cfg_access_lock(g);
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 4, e->bar1_lo);
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 8, e->bar1_hi);
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 12, e->bar3_lo);
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 16, e->bar3_hi);
+    if (e->rom_placed)
+        pci_write_config_dword(g, PCI_ROM_ADDRESS, e->rom);
+    pci_write_config_word(g, PCI_COMMAND, e->cmd);
+    pci_cfg_access_unlock(g);
+
+    r = &g->resource[NV_GPU_BAR1];
+    r->start = e->r1s; r->end = e->r1e; r->flags = e->r1f;
+    if (win && r->start)
+        insert_resource(win, r);
+    r = &g->resource[3];
+    r->start = e->r3s; r->end = e->r3e; r->flags = e->r3f;
+    if (win && r->start)
+        insert_resource(win, r);
+    if (e->rom_placed) {
+        r = &g->resource[PCI_ROM_RESOURCE];
+        r->start = e->ros; r->end = e->roe; r->flags = e->rof;
+        if (win)
+            insert_resource(win, r);
+    }
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: pure-grow: %s restored to boot geometry.\n",
+        pci_name(g));
+    e->st = 0;
+}
+
+static void nv_pg_place_ep(struct nv_pg_ep *e, u64 target,
+                           struct resource *win, int size_exp, int *bad)
+{
+    struct pci_dev *g = e->gpu;
+    struct resource *r;
+    u32 lo, hi, ctrl;
+    int off;
+
+    off = nv_rebar_find_bar1_ctrl(g);
+    if (off < 0) {
+        *bad = 1;
+        return;
+    }
+    pci_read_config_dword(g, off, &ctrl);
+    if (((ctrl >> 8) & 0x3f) != (u32)size_exp) {
+        pci_cfg_access_lock(g);
+        pci_write_config_dword(g, off,
+                               (ctrl & ~(u32)0x3f00) |
+                               ((u32)size_exp << 8));
+        pci_cfg_access_unlock(g);
+        pci_read_config_dword(g, off, &ctrl);
+        if (((ctrl >> 8) & 0x3f) != (u32)size_exp) {
+            *bad = 1;
+            return;
+        }
+        msleep(20);     /* resize propagation before BAR programming */
+    }
+
+    pci_cfg_access_lock(g);
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 4,
+                           (u32)e->nb1 | (e->bar1_lo & 0xfu));
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 8,
+                           (u32)(e->nb1 >> 32));
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 12,
+                           (u32)e->nb3 | (e->bar3_lo & 0xfu));
+    pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 16,
+                           (u32)(e->nb3 >> 32));
+    if (e->rom_placed)
+        pci_write_config_dword(g, PCI_ROM_ADDRESS,
+                               (u32)e->nrom | (e->rom & 1u));
+    pci_read_config_dword(g, PCI_BASE_ADDRESS_0 + 4, &lo);
+    pci_read_config_dword(g, PCI_BASE_ADDRESS_0 + 8, &hi);
+    pci_write_config_word(g, PCI_COMMAND, e->cmd);
+    pci_cfg_access_unlock(g);
+
+    if (((u64)hi << 32 | (lo & 0xfffffff0u)) != e->nb1) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: pure-grow: %s BAR1 readback %08x:%08x != %llx - refusing.\n",
+            pci_name(g), hi, lo, e->nb1);
+        *bad = 1;
+        return;
+    }
+
+    r = &g->resource[NV_GPU_BAR1];
+    r->start = (resource_size_t)e->nb1;
+    r->end = (resource_size_t)(e->nb1 + target - 1);
+    r->flags &= ~IORESOURCE_UNSET;
+    if (insert_resource(win, r) != 0) {
+        r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+        *bad = 1;
+        return;
+    }
+    if (e->r3s != 0) {
+        r = &g->resource[3];
+        r->start = (resource_size_t)e->nb3;
+        r->end = (resource_size_t)(e->nb3 + (u64)(e->r3e - e->r3s));
+        r->flags &= ~IORESOURCE_UNSET;
+        if (insert_resource(win, r) != 0) {
+            r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+            *bad = 1;
+            return;
+        }
+    }
+    if (e->rom_placed) {
+        r = &g->resource[PCI_ROM_RESOURCE];
+        r->start = (resource_size_t)e->nrom;
+        r->end = (resource_size_t)(e->nrom + (u64)(e->roe - e->ros));
+        r->flags &= ~(IORESOURCE_UNSET | IORESOURCE_PCI_FIXED);
+        if (insert_resource(win, r) != 0) {
+            r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+            *bad = 1;
+            return;
+        }
+    }
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: pure-grow: %s placed BAR1 [%llx-%llx] BAR3 [%llx-%llx].\n",
+        pci_name(g), e->nb1, e->nb1 + target - 1, e->nb3,
+        e->nb3 + (u64)(e->r3e - e->r3s));
+    e->st = 2;
+}
+
+/* Config-only total unwind, strict reverse order. */
+static void nv_pg_unwind(struct nv_pg_ep *eps, int nq,
+                         struct nv_pg_win *ws, int nw, u64 target)
+{
+    int j, k;
+
+    for (k = nq - 1; k >= 0; k--) {
+        if (eps[k].st == 2) {
+            struct pci_dev *g = eps[k].gpu;
+
+            pci_cfg_access_lock(g);
+            pci_write_config_word(g, PCI_COMMAND,
+                                  eps[k].cmd & ~(u16)(PCI_COMMAND_MEMORY |
+                                                      PCI_COMMAND_IO));
+            pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 4, 0);
+            pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 8, 0);
+            pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 12, 0);
+            pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 16, 0);
+            pci_write_config_dword(g, PCI_ROM_ADDRESS, 0);
+            pci_cfg_access_unlock(g);
+            {
+                struct resource *r = &g->resource[NV_GPU_BAR1];
+
+                if (r->parent)
+                    release_resource(r);
+                r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+                r = &g->resource[3];
+                if (r->parent)
+                    release_resource(r);
+                r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+                if (eps[k].rom_placed) {
+                    r = &g->resource[PCI_ROM_RESOURCE];
+                    if (r->parent)
+                        release_resource(r);
+                    r->start = 0; r->end = 0;
+                    r->flags |= IORESOURCE_UNSET;
+                }
+            }
+            eps[k].st = 1;
+        }
+    }
+    /* Windows bottom-up: an intermediate may only retreat once its
+     * children are already back inside the boot range (coverage rule
+     * refuses a shrink that would uncover a child; endpoints are
+     * already zeroed above, so the raw fallback there is tree repair
+     * only, never a live-decode hazard). */
+    for (j = nw - 1; j >= 0; j--) {
+        if (ws[j].st != 2)
+            continue;
+        if (nv_rebar_set_win(ws[j].br, ws[j].idx, ws[j].os, ws[j].oe,
+                             ws[j].parent, true) != 0) {
+            struct resource *r = &ws[j].br->resource[ws[j].idx];
+
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: UNWIND set_win(%s) refused - raw window write.\n",
+                pci_name(ws[j].br));
+            if (r->parent)
+                release_resource(r);
+            r->start = (resource_size_t)ws[j].os;
+            r->end = (resource_size_t)ws[j].oe;
+            r->flags = IORESOURCE_MEM | IORESOURCE_PREFETCH |
+                       IORESOURCE_WINDOW;
+            insert_resource(ws[j].parent ? ws[j].parent : &iomem_resource,
+                            r);
+            nv_rebar_wr_win_hw(ws[j].br, ws[j].os, ws[j].oe, true);
+        }
+        ws[j].st = 0;
+    }
+    for (k = 0; k < nq; k++) {
+        struct pci_dev *imbr;
+        struct resource *win = NULL;
+
+        if (eps[k].st != 1)
+            continue;
+        imbr = eps[k].gpu->bus->self;
+        if (imbr != NULL) {
+            int idx = nv_rebar_win_idx(imbr, true);
+
+            if (idx >= 0)
+                win = &imbr->resource[idx];
+        }
+        nv_pg_restore_ep(&eps[k], win);
+    }
+    (void)target;
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: pure-grow: UNWOUND to boot geometry (config-only); rows fail closed.\n");
+}
+
+static int nv_rebar_grow_pure(struct nv_rebar_plan *plan, int nplan,
+                              int i, struct pci_dev **fresh)
+{
+    struct nv_pg_ep eps[NV_REBAR_MAX_CHAIN];
+    struct nv_pg_win ws[NV_REBAR_MAX_CHAIN];
+    struct pci_dev *dsp, *anc, *g;
+    int nq = 0, nw = 0, j, k, m, rc = -1, bad = 0, dom;
+    u64 target, fp, span, b0, wbase, wend, tmp;
+    struct resource *pwin;
+    int pidx;
+
+    memset(eps, 0, sizeof(eps));
+    memset(ws, 0, sizeof(ws));
+
+    dsp = pci_get_domain_bus_and_slot(plan[i].domain, plan[i].dsp_bus,
+                                      plan[i].dsp_devfn);
+    if (dsp == NULL || !plan[i].dsp_valid || plan[i].size_exp < 0) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: pure-grow: branch identity missing for %s - refused.\n",
+            pci_name(plan[i].dev));
+        return -1;
+    }
+    target = pci_rebar_size_to_bytes(plan[i].size_exp);
+
+    /* branch membership: every pure-grow plan under this dsp */
+    for (k = 0; k < nplan; k++) {
+        if (!plan[k].pure_grow || plan[k].pg_done)
+            continue;
+        if (!plan[k].dsp_valid || plan[k].dsp_bus != plan[i].dsp_bus ||
+            plan[k].dsp_devfn != plan[i].dsp_devfn)
+            continue;
+        if (pci_rebar_size_to_bytes(plan[k].size_exp) != target) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s targets a different size than the branch - refused.\n",
+                pci_name(plan[k].dev));
+            pci_dev_put(dsp);
+            return -1;
+        }
+        /* Only the verify loop's own references: a fresh pci_get here
+         * would leak (the loop owns fresh[]) or race (a device the
+         * loop could not find is not ours to touch). */
+        g = fresh[k];
+        if (g == NULL || !nv_rebar_config_alive(g)) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: branch member %s not alive - refused.\n",
+                pci_name(plan[k].dev));
+            pci_dev_put(dsp);
+            return -1;
+        }
+        nv_rebar_wake(g);
+        eps[nq].gpu = g;
+        eps[nq].row = k;
+        /* Aux footprint must be known BEFORE layout: park has not run
+         * yet, read the same resource records it will save.  ROM only
+         * counts when ENABLED in the register: a disabled 32-bit ROM
+         * (this box: 0c @7c080000, 0d @7a080000) lives in the MEM-side
+         * cluster we never touch, and a ROM BAR cannot reach a block
+         * above 4G at all - leave such records exactly where they are. */
+        {
+            struct resource *r = &g->resource[3];
+            u32 rv = 0;
+
+            eps[nq].r3s = r->start;
+            eps[nq].r3e = r->end;
+            r = &g->resource[PCI_ROM_RESOURCE];
+            eps[nq].ros = r->start;
+            eps[nq].roe = r->end;
+            pci_read_config_dword(g, PCI_ROM_ADDRESS, &rv);
+            eps[nq].rom_placed = (rv & 1) && (r->start != 0) &&
+                                 !(r->flags & IORESOURCE_UNSET);
+        }
+        if (++nq >= NV_REBAR_MAX_CHAIN) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: too many branch members - refused.\n");
+            pci_dev_put(dsp);
+            return -1;
+        }
+    }
+    if (nq < 2) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: pure-grow: fewer than two branch members - refused.\n");
+        pci_dev_put(dsp);
+        return -1;
+    }
+    msleep(20);
+
+    /* bridge chain, top-down: every ancestor window from head-child to
+     * the leaf DSPs feeding the endpoints */
+    for (k = 0; k < nq; k++) {
+        for (anc = eps[k].gpu->bus->self; anc != NULL;
+             anc = anc->bus->self) {
+            bool seen = false;
+
+            for (m = 0; m < nw; m++) {
+                if (ws[m].br == anc)
+                    seen = true;
+            }
+            if (!seen && nw < NV_REBAR_MAX_CHAIN)
+                ws[nw++].br = anc;
+            if (anc == dsp)
+                break;
+        }
+    }
+    /* sort top-down by the bus the bridge sits on */
+    for (j = 1; j < nw; j++) {
+        for (m = j; m > 0 &&
+             ws[m - 1].br->bus->number > ws[m].br->bus->number; m--) {
+            struct nv_pg_win t = ws[m - 1];
+
+            ws[m - 1] = ws[m];
+            ws[m] = t;
+        }
+    }
+    for (j = 0; j < nw; j++) {
+        ws[j].idx = nv_rebar_win_idx(ws[j].br, true);
+        if (ws[j].idx < 0) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s has no pref window - refused.\n",
+                pci_name(ws[j].br));
+            pci_dev_put(dsp);
+            return -1;
+        }
+        ws[j].os = ws[j].br->resource[ws[j].idx].start;
+        ws[j].oe = ws[j].br->resource[ws[j].idx].end;
+        ws[j].parent = ws[j].br->resource[ws[j].idx].parent;
+    }
+    if (dsp->bus->self == NULL) {
+        pci_dev_put(dsp);
+        return -1;
+    }
+    pidx = nv_rebar_win_idx(dsp->bus->self, true);
+    if (pidx < 0) {
+        pci_dev_put(dsp);
+        return -1;
+    }
+    pwin = &dsp->bus->self->resource[pidx];
+
+    /* layout: target-aligned blocks, aux (BAR3+ROM+slack) after each */
+    fp = SZ_64M;
+    for (k = 0; k < nq; k++) {
+        tmp = (u64)(eps[k].r3e - eps[k].r3s) + 1;
+        if (eps[k].r3s == 0)
+            tmp = 0;
+        if (eps[k].rom_placed)
+            tmp += (u64)(eps[k].roe - eps[k].ros) + 1;
+        if (tmp > fp - SZ_1M) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s aux footprint %llx too large - refused.\n",
+                pci_name(eps[k].gpu), tmp);
+            pci_dev_put(dsp);
+            return -1;
+        }
+    }
+    span = (u64)(nq - 1) * ALIGN(target + fp, target) + target + fp;
+    dom = pci_domain_nr(dsp->bus);
+    /* Chain-exclusion law (boot-5, the root-move precedent): the search
+     * area IS our parent window's resource, and the wave's demand packer
+     * already excludes our chain - so the parent's own window (and the
+     * identical window of every ancestor above it) sit in the occupancy
+     * list and would cover the entire search space.  Exclude the chain
+     * (about to be rewritten wholesale), both endpoints (parked), and
+     * every ancestor of the parent.  What MUST remain in occupancy:
+     * verified sibling windows and the pins of placed GPUs. */
+    g_nv_rebar_nexcl = 0;
+    /* parent window owner (01:00.0) and every ancestor above it */
+    for (anc = dsp->bus->self; anc != NULL; anc = anc->bus->self) {
+        if (g_nv_rebar_nexcl >= NV_REBAR_MAX_CHAIN)
+            break;
+        g_nv_rebar_occ_excl[g_nv_rebar_nexcl++] = anc;
+    }
+    /* chain bridges (leaf DSPs up to and including branch DSP) and the
+     * parked endpoints */
+    for (k = 0; k < nq && g_nv_rebar_nexcl < NV_REBAR_MAX_CHAIN; k++) {
+        struct pci_dev *exq[NV_REBAR_MAX_CHAIN];
+        int nexq = 0, mm;
+        bool dup;
+
+        exq[nexq++] = eps[k].gpu;
+        for (anc = eps[k].gpu->bus->self; anc != NULL;
+             anc = anc->bus->self) {
+            if (nexq >= NV_REBAR_MAX_CHAIN)
+                break;
+            exq[nexq++] = anc;
+            if (anc == dsp)
+                break;
+        }
+        for (mm = 0; mm < nexq; mm++) {
+            int pp;
+
+            dup = false;
+            for (pp = 0; pp < g_nv_rebar_nexcl; pp++)
+                if (g_nv_rebar_occ_excl[pp] == exq[mm])
+                    dup = true;
+            if (!dup && g_nv_rebar_nexcl < NV_REBAR_MAX_CHAIN)
+                g_nv_rebar_occ_excl[g_nv_rebar_nexcl++] = exq[mm];
+        }
+    }
+    nv_rebar_collect_occupied(dom);
+    b0 = nv_rebar_find_gap((u64)pwin->start, (u64)pwin->end, span,
+                           target);
+    if (b0 == 0) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: pure-grow: no %llx block free under %pR - refused, rows fail closed.\n",
+            span, pwin);
+        pci_dev_put(dsp);
+        return -1;
+    }
+    wbase = b0;
+    wend = b0 + span - 1;
+    for (k = 0; k < nq; k++) {
+        eps[k].nb1 = b0 + (u64)k * ALIGN(target + fp, target);
+        eps[k].nb3 = eps[k].nb1 + target;
+        eps[k].nrom = eps[k].nb3 + SZ_32M;
+        if (eps[k].rom_placed &&
+            eps[k].nrom + (u64)(eps[k].roe - eps[k].ros) > (u64)SZ_4G) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s has an ENABLED ROM that cannot reach above 4G - refused.\n",
+                pci_name(eps[k].gpu));
+            pci_dev_put(dsp);
+            return -1;
+        }
+    }
+    if (wend > (u64)pwin->end) {
+        pci_dev_put(dsp);
+        return -1;
+    }
+    /* per-bridge new range: a leaf DSP takes only its own endpoint's
+     * block (sibling windows must not overlap laterally); every other
+     * bridge in the chain spans all blocks. */
+    for (j = 0; j < nw; j++) {
+        ws[j].ns = wbase;
+        ws[j].ne = wend;
+        for (k = 0; k < nq; k++) {
+            if (eps[k].gpu->bus->self == ws[j].br) {
+                ws[j].ns = eps[k].nb1;
+                ws[j].ne = eps[k].nb1 + target + fp - 1;
+            }
+        }
+    }
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: pure-grow: branch %s %d endpoint(s) target %llx, chain pref [%llx-%llx] -> [%llx-%llx] (pure writes, zero link events).\n",
+        pci_name(dsp), nq, target, ws[0].os, ws[0].oe, wbase, wend);
+
+    /* phase 1: park */
+    for (k = 0; k < nq; k++)
+        nv_pg_park_ep(&eps[k]);
+
+    /* phase 2: clear bottom-up, set top-down */
+    for (j = nw - 1; j >= 0; j--) {
+        nv_rebar_clear_side(ws[j].br, true);
+        ws[j].st = 1;
+    }
+    for (j = 0; j < nw && !bad; j++) {
+        struct resource *parent = ws[j].parent;
+
+        for (m = 0; m < j; m++) {
+            if (ws[m].br == ws[j].br->bus->self)
+                parent = &ws[m].br->resource[ws[m].idx];
+        }
+        if (nv_rebar_set_win(ws[j].br, ws[j].idx, ws[j].ns, ws[j].ne,
+                             parent, true) != 0) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s window move refused.\n",
+                pci_name(ws[j].br));
+            bad = 1;
+        } else {
+            ws[j].st = 2;
+        }
+    }
+
+    /* phase 3: place endpoints */
+    for (k = 0; k < nq && !bad; k++) {
+        struct pci_dev *imbr = eps[k].gpu->bus->self;
+        struct resource *win = NULL;
+        int idx = imbr ? nv_rebar_win_idx(imbr, true) : -1;
+
+        if (idx >= 0)
+            win = &imbr->resource[idx];
+        if (win == NULL) {
+            bad = 1;
+            break;
+        }
+        nv_pg_place_ep(&eps[k], target, win, plan[i].size_exp, &bad);
+    }
+
+    /* phase 4: verify every endpoint against its own plan row's boot
+     * footprint (bar_sz[]), and the chain at the new ranges. */
+    if (!bad) {
+        for (k = 0; k < nq; k++) {
+            if (!nv_rebar_geometry_ok(eps[k].gpu,
+                                      plan[eps[k].row].size_exp) ||
+                !nv_rebar_all_decoded_bars_placed(eps[k].gpu,
+                                                  &plan[eps[k].row])) {
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: pure-grow: %s geometry/placement verify FAILED.\n",
+                    pci_name(eps[k].gpu));
+                bad = 1;
+                break;
+            }
+        }
+    }
+
+    if (bad) {
+        nv_pg_unwind(eps, nq, ws, nw, target);
+        goto out;
+    }
+
+    for (k = 0; k < nq; k++) {
+        plan[eps[k].row].pg_done = true;
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s pure-growth BAR1 %lldM verified.\n",
+            pci_name(eps[k].gpu),
+            (u64)pci_resource_len(eps[k].gpu, NV_GPU_BAR1) >> 20);
+        nv_rebar_pin_bar1(eps[k].gpu);
+    }
+    rc = 0;
+
+out:
+    pci_dev_put(dsp);
+    return rc;
+}
+
 static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
                                        unsigned int domain)
 {
@@ -3210,6 +4732,7 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
             nv_printf(NV_DBG_ERRORS,
                 "NVRM: rebar: %s BAR1 %lldM verified.\n", pci_name(fresh[i]),
                 (u64)pci_resource_len(fresh[i], NV_GPU_BAR1) >> 20);
+            nv_rebar_pin_bar1(fresh[i]);
             continue;
         }
 
@@ -3245,6 +4768,22 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
              */
             nv_rebar_collect_occupied(domain);
 
+            /*
+             * Deferred rows may sit directly under a cascade another
+             * row's repack just SBR'd (the branch repack takes both
+             * GPUs and resets both slots).  This fabric's config
+             * paths return slowly after a reset; waiting for them
+             * here prevents the "BAR regs never settled"
+             * misclassification that skipped 0d's repair on boot-12
+             * seven seconds after its own reset.
+             */
+            if (plan[i].deferred && fresh[i] != NULL) {
+                int t;
+
+                for (t = 0; t < 15 && !nv_rebar_config_alive(fresh[i]); t++)
+                    msleep(3000);
+            }
+
             /* A rescan of a not-yet-settled device is what records
              * its BARs as absent; never replace one mid-recovery. */
             if (!nv_rebar_bars_settling(fresh[i])) {
@@ -3257,6 +4796,7 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
             /* Size from the boot capture, swapping the BAR1 term to
              * this device's (possibly reprogrammed) target size. */
             bool repacked = false;
+            bool repack_attempted = false;
 
             ep = plan[i].boot_ep;
             want = pci_rebar_size_to_bytes(plan[i].size_exp);
@@ -3272,14 +4812,116 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
              * the root, so re-lookup our device afterwards.
              */
             {
-                struct pci_dev *root = nv_rebar_repack_root(fresh[i]);
+                struct pci_dev *root;
+                bool root_ref = false;
 
+                /* Row whose branch already pure-grew (sibling did the
+                 * whole cascade): verified + pinned there. */
+                if (plan[i].deferred && plan[i].pg_done)
+                    continue;
+
+                /* BOOT-19 pure-wave law: with the repack disabled,
+                 * a deferred row keeps its working boot geometry
+                 * and fails closed - no mem-gate, no pre-grow, no
+                 * teardown, no SBR (poison isolation experiment).
+                 * BOOT-25: with the pure-grow knob set, grow the
+                 * branch with pref-side config writes ONLY first; a
+                 * refusal or a mid-sequence failure unwinds
+                 * config-only and the row then fails closed exactly
+                 * as the pure-wave law requires. */
+                if (plan[i].deferred && !nv_rebar_deferred_repack) {
+                    if (plan[i].pure_grow &&
+                        nv_rebar_grow_pure(plan, nplan, i, fresh) == 0)
+                        continue;
+                    if (fresh[i] != NULL)
+                        nv_printf(NV_DBG_ERRORS,
+                            "NVRM: rebar: %s deferred repack DISABLED (pure-wave law): boot geometry kept, row fails closed WITHOUT teardown.\n",
+                            pci_name(fresh[i]));
+                    continue;
+                }
+
+                /*
+                 * DEFERRED rows repack BRANCH-LOCAL (their DSP): a
+                 * chain-rooted repack tears down the ALREADY-VERIFIED
+                 * GPUs' endpoints too and re-adds everyone over links
+                 * that never dropped - the boot-7b/9 bind-poison
+                 * (cured per-device by the repack's slot SBRs, but a
+                 * verified GPU should never be churned at all).  With
+                 * root = the branch DSP the churn is exactly this
+                 * pair, the pool is the branch's own window (grown
+                 * non-destructively into the chain slack the removal
+                 * wave already made), and 02:00/02:04 windows stay
+                 * untouched under 05/08's feet.
+                 */
+                if (plan[i].deferred && plan[i].dsp_valid) {
+                    root = pci_get_domain_bus_and_slot(plan[i].domain,
+                                                       plan[i].dsp_bus,
+                                                       plan[i].dsp_devfn);
+                    root_ref = true;
+                } else {
+                    root = nv_rebar_repack_root(fresh[i]);
+                }
+
+                if (plan[i].deferred && fresh[i] != NULL &&
+                    nv_rebar_geometry_ok(fresh[i], plan[i].size_exp) &&
+                    nv_rebar_all_decoded_bars_placed(fresh[i], &plan[i])) {
+                    /* The SIBLING deferred row's repack of the same
+                     * branch already delivered this device: repacking
+                     * the branch a second time would be pure link
+                     * roulette. */
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: %s already fully placed by the branch repack - row done.\n",
+                        pci_name(fresh[i]));
+                    if (root_ref)
+                        pci_dev_put(root);
+                    root_ref = false;
+                    root = NULL;
+                    nv_rebar_pin_bar1(fresh[i]);
+                }
+                if (root != NULL && plan[i].deferred && ep.need32 != 0) {
+                    /*
+                     * MEM-SIDE GATE (boot-12/13/14 law): the mem term
+                     * of the boot-footprint model is phantom in every
+                     * observed boot - the kernel places these mem BARs
+                     * inside the untouched boot windows on every boot.
+                     * But a mem repack is globally forbidden, and in
+                     * three boots the refusal arrived AFTER the pref
+                     * repack had already torn the subtree down: the
+                     * presence levers then let the kernel's subtree
+                     * re-add stomp verified siblings.  So: mem demand
+                     * is dropped when the live mem state is healthy
+                     * (normal); when it is NOT healthy the row fails
+                     * CLOSED here - no pre-grow, no teardown, the
+                     * branch keeps its working boot geometry.
+                     */
+                    if (!nv_rebar_side_mem_healthy(root)) {
+                        nv_printf(NV_DBG_ERRORS,
+                            "NVRM: rebar: %s deferred branch mem side live-unhealthy - failing closed WITHOUT teardown: boot geometry kept (boot-14 law).\n",
+                            pci_name(fresh[i]));
+                        if (root_ref)
+                            pci_dev_put(root);
+                        continue;
+                    } else {
+                        ep.need32 = 0;
+                        ep.align32 = 0;
+                    }
+                }
                 if ((root != NULL) && ((ep.need64 != 0) || (ep.need32 != 0))) {
                     bool rp = false;
 
-                    if (ep.need64 != 0)
+                    /* Deferred branches get their pool from the
+                     * deterministic slack pre-grow; the repack then
+                     * runs its proven fits_now path and Phase A -
+                     * which in boot-11 trampled a sibling window -
+                     * never executes. */
+                    if (plan[i].deferred && ep.need64 != 0)
+                        nv_rebar_grow_branch_slack(root, true);
+
+                    if (ep.need64 != 0) {
+                        repack_attempted = true;
                         rp |= (nv_rebar_repack_side(fresh[i], root, true,
                                                     plan, nplan) == 0);
+                    }
                     if (ep.need32 != 0)
                         rp |= (nv_rebar_repack_side(fresh[i], root, false,
                                                     plan, nplan) == 0);
@@ -3290,9 +4932,67 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
                                         plan[i].domain, plan[i].bus,
                                         plan[i].devfn);
                         nv_rebar_snatch_all(plan, nplan, true);
-                        if (fresh[i] == NULL)
+                        if (fresh[i] == NULL) {
+                            if (root_ref)
+                                pci_dev_put(root);
                             continue;
+                        }
+                        /*
+                         * The ep demand is a BOOT-FOOTPRINT MODEL, and
+                         * its mem term over-counts (audio BARs, align
+                         * slabs): boot-8's 0c/0d "need32 19M" exceeded
+                         * their perfectly healthy 17M boot windows, so
+                         * the (forbidden) mem repack was asked at all.
+                         * The repack's own rescan re-places mem BARs
+                         * inside the untouched boot windows - which is
+                         * what the kernel does every single boot.  If
+                         * placement after the repack is COMPLETE, the
+                         * mem demand was phantom: done.  Only a truly
+                         * unplaced BAR0 goes on to re-staging below.
+                         */
+                        if (nv_rebar_geometry_ok(fresh[i], plan[i].size_exp) &&
+                            nv_rebar_all_decoded_bars_placed(fresh[i],
+                                                             &plan[i])) {
+                            nv_printf(NV_DBG_ERRORS,
+                                "NVRM: rebar: %s pref repack delivered full placement - mem-side demand was phantom, repair done.\n",
+                                pci_name(fresh[i]));
+                            if (root_ref)
+                                pci_dev_put(root);
+                            continue;
+                        }
                     }
+                }
+                if (root_ref)
+                    pci_dev_put(root);
+            }
+
+            /*
+             * A repack ATTEMPT tears the subtree's endpoints off
+             * whether or not its rebuild lands. Re-look the device
+             * up before touching it further: boot-12 ran repair_one
+             * and replace_endpoint against an endpoint its own
+             * failed repack had removed - the "prefetch window write
+             * did not land" chaos and the stale pci_dev followed.
+             * If the repack failed to bring the device back, the
+             * presence-recovery tail of the pass is the only thing
+             * allowed to touch it.
+             */
+            if (repack_attempted) {
+                struct pci_dev *q = pci_get_domain_bus_and_slot(
+                                        plan[i].domain, plan[i].bus,
+                                        plan[i].devfn);
+
+                if (q != fresh[i]) {
+                    if (fresh[i] != NULL)
+                        pci_dev_put(fresh[i]);
+                    fresh[i] = q;
+                }
+                if (q == NULL) {
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: %04x:%02x:%02x.%x: repack removed it and failed to rebuild - leaving to presence recovery.\n",
+                        plan[i].domain, plan[i].bus,
+                        PCI_SLOT(plan[i].devfn), PCI_FUNC(plan[i].devfn));
+                    continue;
                 }
             }
 
@@ -3383,13 +5083,73 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
                 pci_name(fresh[i]));
     }
 
+    /*
+     * Placement settling (boot-9 law): a repack's rescan re-adds the
+     * endpoints it tore down, and the kernel is STILL WRITING their
+     * BAR registers when this check first runs - boot-9's final truth
+     * read "BAR1 placed 0x2000M vs target 0x2000M ... FAIL" on three
+     * devices whose sizes were EQUAL (momentarily unset start),
+     * dragged a perfect four-at-target pass through the revert path,
+     * and handed the driver a mid-flight tree.  Give re-placements the
+     * time they take before judging them, re-looking the devices up as
+     * the kernel re-creates them.
+     */
+    {
+        int t;
+
+        for (t = 0; t < 24; t++) {
+            bool pending = false;
+
+            for (i = 0; i < nplan; i++) {
+                struct pci_dev *q;
+
+                if (fresh[i] != NULL &&
+                    nv_rebar_geometry_ok(fresh[i], plan[i].size_exp) &&
+                    nv_rebar_all_decoded_bars_placed(fresh[i], &plan[i]))
+                    continue;
+                q = pci_get_domain_bus_and_slot(plan[i].domain, plan[i].bus,
+                                                plan[i].devfn);
+                if (q != fresh[i]) {
+                    if (fresh[i] != NULL)
+                        pci_dev_put(fresh[i]);
+                    fresh[i] = q;
+                }
+                if (q == NULL ||
+                    !nv_rebar_geometry_ok(q, plan[i].size_exp) ||
+                    !nv_rebar_all_decoded_bars_placed(q, &plan[i]))
+                    pending = true;
+            }
+            if (!pending) {
+                if (t > 0)
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: placements settled after %d ms.\n",
+                        t * 5000);
+                break;
+            }
+            msleep(5000);
+        }
+    }
+
     /* Final truth: every planned device must be fully placed at target
      * (config-space BARs included) or the pass is incomplete. */
     for (i = 0; i < nplan; i++) {
-        if ((fresh[i] == NULL) ||
-            !nv_rebar_geometry_ok(fresh[i], plan[i].size_exp) ||
-            !nv_rebar_all_decoded_bars_placed(fresh[i], &plan[i]))
+        if (fresh[i] == NULL) {
             all_ok = false;
+            continue;
+        }
+        if (!nv_rebar_geometry_ok(fresh[i], plan[i].size_exp)) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: %s FINAL-CHECK fail: BAR1 placed %lldM vs target %lldM.\n",
+                pci_name(fresh[i]),
+                (u64)pci_resource_len(fresh[i], NV_GPU_BAR1) >> 20,
+                pci_rebar_size_to_bytes(plan[i].size_exp) >> 20);
+            all_ok = false;
+        } else if (!nv_rebar_all_decoded_bars_placed(fresh[i], &plan[i])) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: %s FINAL-CHECK fail: a decoded BAR is unplaced (see placement trace).\n",
+                pci_name(fresh[i]));
+            all_ok = false;
+        }
     }
 
 out:
@@ -3711,6 +5471,8 @@ static bool nv_rebar_aliased_bar1(struct pci_dev *gpu)
         return false;       /* unplaced: reported by the size check */
 
     for_each_pci_dev(q) {
+        bool mine, his;
+
         if (q == gpu || !nv_is_display_endpoint(q))
             continue;
         for (r = 0; r < 6; r++) {
@@ -3718,11 +5480,37 @@ static bool nv_rebar_aliased_bar1(struct pci_dev *gpu)
             u64 qe = qs + (u64)pci_resource_len(q, r);
 
             if (qs != 0 && !(qe <= s || qs >= e)) {
+                /*
+                 * Resolve, do not churn (boot-13/14 law: the old
+                 * "re-place the victim" cleanup killed 05's device
+                 * outright and correlates with 08's bind poisoning
+                 * every time it ran).  The PINNED side is verified
+                 * geometry and survives; the interloper's BAR1 is
+                 * de-powered on the spot - a bare config write on an
+                 * unbound device, no reset, no bridge touched.  The
+                 * interloper's row then fails closed on size.
+                 */
+                mine = nv_rebar_pin_holds(gpu, s);
+                his = nv_rebar_pin_holds(q, qs);
                 nv_printf(NV_DBG_ERRORS,
-                    "NVRM: rebar: %s BAR1 [%llx-%llx) ALIASES %s BAR%d [%llx-%llx) - not placed.\n",
-                    pci_name(gpu), s, e - 1, pci_name(q), r, qs, qe - 1);
+                    "NVRM: rebar: %s BAR1 [%llx-%llx) ALIASES %s BAR%d [%llx-%llx) (pinned %d/%d).\n",
+                    pci_name(gpu), s, e - 1, pci_name(q), r, qs, qe - 1,
+                    mine, his);
+                if (mine || !his) {
+                    if (r == NV_GPU_BAR1) {
+                        nv_rebar_zero_bar1(q, qs, qe - 1);
+                    } else {
+                        /* not a BAR1-vs-BAR1 pair: cannot resolve
+                         * by de-powering an endpoint BAR1 we do not
+                         * own here - report and let the row fail. */
+                        pci_dev_put(q);
+                        return true;
+                    }
+                    continue;             /* alias gone, keep scanning */
+                }
+                nv_rebar_zero_bar1(gpu, s, e - 1);
                 pci_dev_put(q);
-                return true;
+                return true;              /* we were the interloper */
             }
         }
     }
@@ -3854,24 +5642,173 @@ static void nv_rebar_branch_place(struct nv_rebar_plan *plan, int nplan,
         pci_dev_put(qs[i]);
 }
 
+/*
+ * Raw-config link readiness for a device just removed from the kernel
+ * tree (no pci_dev): walk capability list on bus/devfn directly and
+ * report the PCIe Link Status register.  Returns the LnkSta word, or
+ * 0 when the config space is unreadable (device still retraining).
+ */
+static u16 nv_rebar_raw_lnksta(struct pci_bus *bus, unsigned devfn)
+{
+    u32 ven = 0, lnk = 0;
+    u8 cap, pos = 0;
+    int hops = 0;
+
+    if (pci_bus_read_config_dword(bus, devfn, PCI_VENDOR_ID, &ven) != 0 ||
+        ven == 0xffffffffu)
+        return 0;
+    if (pci_bus_read_config_byte(bus, devfn, PCI_CAPABILITY_LIST,
+                                 &cap) != 0)
+        return 0;
+    pos = cap & 0xfc;
+    while (pos >= 0x40 && hops++ < 48) {
+        u8 id = 0, next = 0;
+
+        if (pci_bus_read_config_byte(bus, devfn, pos, &id) != 0 ||
+            pci_bus_read_config_byte(bus, devfn, pos + 1, &next) != 0)
+            return 0;
+        if (id == PCI_CAP_ID_EXP) {
+            if (pci_bus_read_config_dword(bus, devfn, pos + 0x12,
+                                          &lnk) != 0)
+                return 0;
+            return (u16)lnk;
+        }
+        pos = next & 0xfc;
+    }
+    return 0;
+}
+
+/*
+ * Wait for every branch link below head to be data-link active and
+ * not training, 3 consecutive agreeing samples (2 s apart), capped at
+ * `cap_ms`.  Replaces the inherited fixed 150000 ms settle: on this
+ * fabric links train in well under a minute and the rescan loop below
+ * is the backstop either way, but early boots proved rescans fired
+ * mid-retrain misplace BARs, so links must be PROVEN quiet, not
+ * assumed quiet by a stopwatch.
+ */
+static void nv_rebar_wait_branch_links(struct pci_bus *bus,
+                                       const unsigned *devfns, int n,
+                                       int cap_ms)
+{
+    int waited = 0, ok = 0, ready = 0;
+
+    while (waited < cap_ms) {
+        int i;
+
+        ready = 0;
+        for (i = 0; i < n; i++) {
+            u16 sta = nv_rebar_raw_lnksta(bus, devfns[i]);
+
+            if (sta && (sta & PCI_EXP_LNKSTA_DLLLA) &&
+                !(sta & PCI_EXP_LNKSTA_LT))
+                ready++;
+        }
+        if (ready == n) {
+            if (++ok >= 3)
+                break;
+        } else {
+            ok = 0;
+        }
+        msleep(2000);
+        waited += 2000;
+    }
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: branch links settled after %d ms (%d/%d up)\n",
+        waited, ready, n);
+}
+
+/*
+ * Remove every live head-level branch DSP that hosts a planned GPU
+ * (after a rescan they are back in the tree, possibly holding
+ * unplaced/aliased BARs at the too-large ctrl size; re-stage and
+ * old-size restore both re-add them afterwards).  Multi-branch safe.
+ */
+static void nv_rebar_remove_planned_dsps(struct nv_rebar_plan *plan,
+                                         int nplan, struct pci_dev *head,
+                                         const char *why)
+{
+    struct pci_dev *seen[NV_REBAR_MAX_CHAIN];
+    int nseen = 0;
+    int i, k;
+
+    memset(seen, 0, sizeof(seen));
+    for (i = 0; i < nplan; i++) {
+        struct pci_dev *p = pci_get_domain_bus_and_slot(plan[i].domain,
+                                                        plan[i].bus,
+                                                        plan[i].devfn);
+        struct pci_dev *d;
+        bool done = false;
+
+        if (p == NULL)
+            continue;
+        d = p->bus->self;
+        while (d != NULL && d->bus != head->subordinate)
+            d = d->bus->self;
+        if (d != NULL) {
+            for (k = 0; k < nseen; k++) {
+                if (seen[k] == d)
+                    done = true;
+            }
+            if (!done && nseen < NV_REBAR_MAX_CHAIN) {
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: resize: removed branch DSP %s (%s)\n",
+                    pci_name(d), why);
+                seen[nseen++] = d;
+            }
+        }
+        pci_dev_put(p);
+    }
+    for (k = 0; k < nseen; k++)
+        pci_stop_and_remove_bus_device(seen[k]);
+}
+
+/* Count display endpoints in a bridge's subtree (plan-time scope rule). */
+static int nv_rebar_subtree_display_count(struct pci_dev *br)
+{
+    struct pci_bus *bus = br->subordinate;
+    struct pci_dev *dev;
+    int n = 0;
+
+    if (bus == NULL)
+        return 0;
+    list_for_each_entry(dev, &bus->devices, bus_list) {
+        if (pci_is_bridge(dev)) {
+            n += nv_rebar_subtree_display_count(dev);
+            continue;
+        }
+        if (nv_is_display_endpoint(dev))
+            n++;
+    }
+    return n;
+}
+
 static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
 {
-    struct pci_dev *rp, *head, *dsp;
+    struct pci_dev *rp, *head;
+    struct pci_dev *dsps[NV_REBAR_MAX_CHAIN];
+    unsigned dsp_devfn[NV_REBAR_MAX_CHAIN];
+    int ndsp = 0;
     struct pci_dev *dev;
     u64 target, need;
     int i, stage, attempt;
 
+    memset(dsps, 0, sizeof(dsps));
+
     /*
-     * One pass may grow a GROUP of GPUs when every plan shares the
-     * SAME branch DSP (e.g. the two GPUs nested under 02:08.0): the
-     * single removal takes all of them, one chain widen hosts all,
-     * and one rescan re-places all.  Plans spanning different DSPs
-     * decline: that would be multiple branch removals in one pass,
-     * a wider scope this mechanism is built to avoid.
+     * One pass may grow a GROUP of GPUs when every plan lives under
+     * the SAME root port and chain head, in one or several of the
+     * head's branch DSPs: the removals take exactly the branches
+     * whose GPUs are all plan members (guard below), one chain widen
+     * hosts the whole demand, and ONE rescan re-places every branch
+     * from scratch - the mode where the kernel's packer has never
+     * misplaced anything, because nothing healthy is left inside to
+     * alias over.  Plans spanning different heads decline.
      */
-    rp = head = dsp = NULL;
+    rp = head = NULL;
     for (i = 0; i < nplan; i++) {
         struct pci_dev *rp_i, *head_i, *dsp_i;
+        int k;
 
         if (!nv_rebar_chain_of(plan[i].dev, &rp_i, &head_i, &dsp_i)) {
             nv_printf(NV_DBG_ERRORS,
@@ -3882,13 +5819,10 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
         if (i == 0) {
             rp = rp_i;
             head = head_i;
-            dsp = dsp_i;
-            continue;
-        }
-        if (rp_i != rp || head_i != head || dsp_i != dsp) {
+        } else if (rp_i != rp || head_i != head) {
             nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: branch-grow declined: plans span different branches (%s vs %s).\n",
-                pci_name(dsp), pci_name(dsp_i));
+                "NVRM: rebar: branch-grow declined: plans span different chains (%s vs %s).\n",
+                pci_name(dsps[0]), pci_name(dsp_i));
             return false;
         }
         if (plan[i].size_exp != plan[0].size_exp) {
@@ -3897,10 +5831,91 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
                 pci_name(plan[i].dev), pci_name(plan[0].dev));
             return false;
         }
+        for (k = 0; k < ndsp; k++) {
+            if (dsps[k] == dsp_i)
+                break;
+        }
+        if (k == ndsp) {
+            /*
+             * A branch hosting MORE THAN ONE display endpoint is
+             * NEVER removable.  boot-4 + boot-6 first proved it;
+             * boot-20 re-proved it under ELIMINATED-CONFOUND
+             * conditions (repack fully OFF, pure clean wave, exactly
+             * one link generation) and pinned the mechanism byte-
+             * exactly: the kernel's re-add sizes 0b:00.0's MEM window
+             * from the bus-0c endpoints alone (17M) and never folds
+             * in its child bridge 0b:10.0's own 17M window demand -
+             * "bridge window [mem size 0x01100000]: failed to
+             * assign", 0d BAR0 unassigned, its HW-programmed boot
+             * address (0x79000000) silently ORPHANED outside the new
+             * 34M cluster at 7a000000.  The starvation then recurs on
+             * the OLD-SIZE RESTORE itself: the cascade poisons its
+             * own retreat, leaving a present-but-dead endpoint until
+             * reboot, and (boot-20) drags every healthy sibling plan
+             * down to boot geometry with it.  No legitimate fix
+             * exists: recovery needs mem-window surgery, globally
+             * forbidden.  Such plans DEFER: ctrl stays programmed at
+             * target, the device stays put, and verify_and_repair
+             * grows the branch PREF windows in place via the subtree
+             * repack (mem side untouched, no bridge ever leaves the
+             * tree).  (boot-19 note: the deferred repack is itself
+             * poison-prone - nv_rebar_deferred_repack defaults OFF
+             * and these rows fail closed at boot geometry, the
+             * proven-best 2x8G + 2xboot end state.)
+             */
+            if (nv_rebar_subtree_display_count(dsp_i) > 1) {
+                plan[i].deferred = true;
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: branch-grow: %s deferred to pref-repack path (branch %s hosts multiple endpoints).\n",
+                    pci_name(plan[i].dev), pci_name(dsp_i));
+                continue;
+            }
+            if (ndsp == NV_REBAR_MAX_CHAIN) {
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: branch-grow declined: too many branches.\n");
+                return false;
+            }
+            dsps[ndsp++] = dsp_i;
+        } else if (nv_rebar_subtree_display_count(dsp_i) > 1) {
+            plan[i].deferred = true;   /* sibling of a deferred plan */
+        }
     }
 
     /*
-     * Every display endpoint under the DSP being removed must be a
+     * BOOT-25 pure-grow selection: deferred rows take the zero-link-
+     * event pref growth instead of failing closed, at the knob's size
+     * (the manifest's 8G target is unreachable for this cascade; the
+     * knob size must be a size the endpoints' ReBAR caps support -
+     * place_ep readback-gates it and unwinds fail-closed otherwise).
+     */
+    if (nv_rebar_pure_grow_mb != 0) {
+        for (i = 0; i < nplan; i++) {
+            if (!plan[i].deferred)
+                continue;
+            plan[i].pure_grow = true;
+            /* plan size_exp convention = MB-based ReBAR ctrl exponent
+             * (8192M = 13): order_base_2 of the MiB VALUE, not bytes. */
+            plan[i].size_exp = (int)order_base_2((u64)nv_rebar_pure_grow_mb);
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: branch-grow: %s selected for PURE GROWTH to %u MB (zero link events).\n",
+                pci_name(plan[i].dev), nv_rebar_pure_grow_mb);
+        }
+    }
+
+    if (ndsp == 0) {
+        /*
+         * Every plan lives on a multi-endpoint branch: nothing is
+         * removable.  Claim the pass (do NOT fall to the staged
+         * rescan - it removes DSPs too) and let verify_and_repair
+         * grow the branch pref-side in place via subtree repack.
+         */
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: branch-grow: all plans deferred (no removable branch); growth proceeds via pref repack, no bridge removal.\n");
+        return true;
+    }
+
+    /*
+     * Every display endpoint under ANY DSP being removed must be a
      * plan member: the removal takes the whole branch, and anything
      * unplanned would re-enter the tree with no authority over it
      * (arm43-era guard, generalized from the single-target case -
@@ -3911,11 +5926,14 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
     for_each_pci_dev(dev) {
         struct pci_bus *b;
         bool under = false, planned = false;
+        int k;
 
-        for (b = dev->bus; b != NULL; b = b->parent) {
-            if (b == dsp->subordinate) {
-                under = true;
-                break;
+        for (k = 0; k < ndsp && !under; k++) {
+            for (b = dev->bus; b != NULL; b = b->parent) {
+                if (b == dsps[k]->subordinate) {
+                    under = true;
+                    break;
+                }
             }
         }
         if (!under || !nv_is_display_endpoint(dev))
@@ -3928,8 +5946,8 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
         }
         if (!planned) {
             nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: branch grow declined: %s also feeds unplanned %s.\n",
-                pci_name(dsp), pci_name(dev));
+                "NVRM: rebar: branch grow declined: a removed branch also feeds unplanned %s.\n",
+                pci_name(dev));
             pci_dev_put(dev);
             return false;
         }
@@ -3986,7 +6004,10 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
                     break;
                 }
             }
-            if (planned)
+            /* a DEFERRED plan keeps its placed footprint during this
+             * pass: its BARs consume aligned slots like any unplanned
+             * endpoint and must be charged. */
+            if (planned && !plan[i].deferred)
                 continue;
             for (rb = 0; rb < PCI_NUM_RESOURCES; rb++) {
                 struct resource *r = &g2->resource[rb];
@@ -4002,16 +6023,88 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
         need = (u64)(slots + 1) * target + SZ_128M; /* free-slot safety + siblings/ROM slack */
     }
 
+    /*
+     * Boot-6: with 4 planned GPUs the kernel's re-add repack needs
+     * roughly a 2*target ALIGNED BLOCK per big BAR (its alignalloc
+     * pads each 8G BAR to a 16G block) and the nested cascade branch
+     * (02:08 -> 0a:00 -> 0b pair) nests those blocks through two more
+     * window levels - true demand ~64G.  My tight (slots+1)*S = 40G
+     * ask made alignalloc fail EVERY 8G BAR1 silently (branch windows
+     * kept their boot-size programming, all BAR1s unplaced, not even
+     * a "can't assign" line) - an undersize is not a clean refusal,
+     * it is a puzzle for the takeover to fail on.  Beyond a single
+     * GPU, stop second-guessing the kernel's allocator: offer the
+     * whole upper aperture (the 256G host window less slack; only
+     * this chain's prefetch traffic lives above 4G).  The nplan==1
+     * proven formula is untouched.
+     */
+    if (nplan > 1) {
+        struct resource *hap = nv_rebar_host_aperture(head, true, NULL);
+
+        if (hap != NULL && resource_size(hap) > SZ_64G) {
+            u64 wide = resource_size(hap) - SZ_2G;
+
+            /* The root complex parks iGPU + xHCI/MEI/audio deep in
+             * the aperture (boot-7: 601e000000-601f11cfff); the
+             * contiguous free span is what it is (207G here).  Ask
+             * for exactly the largest gap that exists: probe the
+             * current occupancy FIRST (the removable branches still
+             * count then - their records sit inside the cluster, so
+             * the landing point is the same or smaller than after
+             * removal).  The repair_side re-collect after the
+             * removals can only find the gap cheaper. */
+            nv_rebar_collect_occupied(pci_domain_nr(head->bus));
+            {
+                u64 g = nv_rebar_find_gap(hap->start, hap->end, wide,
+                                          SZ_1M);
+
+                if (g == 0) {
+                    /* `wide` cannot fit the aperture at all; find the
+                     * largest power-of-2 span that can. */
+                    u64 sz = SZ_128G;
+
+                    while (sz > SZ_1G &&
+                           nv_rebar_find_gap(hap->start, hap->end,
+                                             sz, SZ_1M) == 0)
+                        sz >>= 1;
+                    wide = sz;
+                    g = nv_rebar_find_gap(hap->start, hap->end,
+                                          wide, SZ_1M);
+                    if (g == 0)
+                        wide = 0;
+                }
+                if (wide > need)
+                    need = wide;
+            }
+        }
+    }
+
     nv_printf(NV_DBG_ERRORS,
-        "NVRM: rebar: branch-grow: removing %s only, widening chain for %lldM BAR1 on %d GPU(s) (need %llx).\n",
-        pci_name(dsp), target >> 20, nplan, need);
+        "NVRM: rebar: branch-grow: removing %d branch(es) for %lldM BAR1 on %d GPU(s) (need %llx).\n",
+        ndsp, target >> 20, nplan, need);
 
     pci_lock_rescan_remove();
 
-    nv_printf(NV_DBG_ERRORS,
-        "NVRM: resize: removed branch DSP %s\n", pci_name(dsp));
-    pci_stop_and_remove_bus_device(dsp);
-    dsp = NULL;                       /* gone with the subtree */
+    /* remember devfns for the raw-config link poll (the pci_devs die) */
+    for (i = 0; i < ndsp; i++)
+        dsp_devfn[i] = dsps[i]->devfn;
+
+    /* The wave IS the one link generation for every endpoint under a
+     * removed branch (boot-17 law): spend their budget now so no
+     * later path (repair re-stage, presence lever, anything) dares
+     * drop those links a second time. */
+    {
+        int j;
+
+        for (j = 0; j < ndsp; j++)
+            nv_rebar_churn_under(plan, nplan, dsps[j]);
+    }
+
+    for (i = 0; i < ndsp; i++) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: resize: removed branch DSP %s\n", pci_name(dsps[i]));
+        pci_stop_and_remove_bus_device(dsps[i]);
+    }
     msleep(3000);
 
     /* find_gap sizes candidates from the global occupancy snapshot;
@@ -4033,9 +6126,10 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
 
     /* Let the branch cascade train before the first scan: windows are
      * sized from the demand VISIBLE at the re-add moment (the manual
-     * law).  The manual procedure waited 3 min for exactly this; the
-     * stage loop below is the backstop. */
-    msleep(150000);
+     * law).  The manual procedure waited 3 min for exactly this; poll
+     * the real link state instead (capped at the old fixed wait - the
+     * stage loop below is the backstop). */
+    nv_rebar_wait_branch_links(head->subordinate, dsp_devfn, ndsp, 150000);
 
     bool placed = false;
     for (stage = 0; stage < 3; stage++) {
@@ -4105,33 +6199,9 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
             break;
 
         nv_printf(NV_DBG_ERRORS,
-            "NVRM: resize: branch warm re-stage %d: removing the DSP again with links up.\n",
+            "NVRM: resize: branch warm re-stage %d: removing the DSPs again with links up.\n",
             stage + 1);
-        {
-            /* The rescan re-added the DSP: it is the parent of the
-             * (present, unplaced) GPU's bus.  Remove it by that live
-             * identity; warm links re-enumerate in seconds. */
-            struct pci_dev *p = pci_get_domain_bus_and_slot(plan->domain,
-                                                            plan->bus,
-                                                            plan->devfn);
-
-            if (p != NULL) {
-                struct pci_dev *d = p->bus->self;
-
-                /* climb to the branch root: the ancestor living on
-                 * the chain head's subordinate bus */
-                while (d != NULL && d->bus != head->subordinate)
-                    d = d->bus->self;
-
-                if (d != NULL) {
-                    nv_printf(NV_DBG_ERRORS,
-                        "NVRM: resize: removed branch DSP %s (re-stage)\n",
-                        pci_name(d));
-                    pci_stop_and_remove_bus_device(d);
-                }
-                pci_dev_put(p);
-            }
-        }
+        nv_rebar_remove_planned_dsps(plan, nplan, head, "re-stage");
         msleep(2000);
     }
 
@@ -4150,53 +6220,36 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
          * re-enumeration at the old size (the ctrl write alone leaves
          * the stale sizing in the kernel's view): same remove-DSP +
          * rescan pattern the refusal path relies on, bounded. */
-        {
-            struct pci_dev *p = pci_get_domain_bus_and_slot(plan->domain,
-                                                            plan->bus,
-                                                            plan->devfn);
+        nv_rebar_remove_planned_dsps(plan, nplan, head,
+                                     "old-size restore");
+        msleep(3000);
+        for (attempt = 1; attempt <= 10; attempt++) {
+            bool every = true;
 
-            if (p != NULL) {
-                struct pci_dev *d = p->bus->self;
+            pci_rescan_bus(head->subordinate);
+            msleep(1500);
+            for (i = 0; i < nplan && every; i++) {
+                struct pci_dev *q = pci_get_domain_bus_and_slot(
+                                        plan[i].domain,
+                                        plan[i].bus,
+                                        plan[i].devfn);
 
-                while (d != NULL && d->bus != head->subordinate)
-                    d = d->bus->self;
-                if (d != NULL) {
-                    nv_printf(NV_DBG_ERRORS,
-                        "NVRM: resize: old-size restore: removing %s for final rescan\n",
-                        pci_name(d));
-                    pci_stop_and_remove_bus_device(d);
-                }
-                pci_dev_put(p);
-                msleep(3000);
-                for (attempt = 1; attempt <= 10; attempt++) {
-                    bool every = true;
-
-                    pci_rescan_bus(head->subordinate);
-                    msleep(1500);
-                    for (i = 0; i < nplan && every; i++) {
-                        struct pci_dev *q = pci_get_domain_bus_and_slot(
-                                                plan[i].domain,
-                                                plan[i].bus,
-                                                plan[i].devfn);
-
-                        if (!(q != NULL &&
-                              pci_resource_start(q, NV_GPU_BAR1) &&
-                              pci_resource_start(q, 0)))
-                            every = false;
-                        else if (nv_rebar_aliased_bar1(q))
-                            every = false;
-                        if (q != NULL)
-                            pci_dev_put(q);
-                    }
-                    if (every) {
-                        nv_printf(NV_DBG_ERRORS,
-                            "NVRM: resize: branch GPUs restored at old size at attempt %d\n",
-                            attempt);
-                        break;
-                    }
-                    msleep(3000);
-                }
+                if (!(q != NULL &&
+                      pci_resource_start(q, NV_GPU_BAR1) &&
+                      pci_resource_start(q, 0)))
+                    every = false;
+                else if (nv_rebar_aliased_bar1(q))
+                    every = false;
+                if (q != NULL)
+                    pci_dev_put(q);
             }
+            if (every) {
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: resize: branch GPUs restored at old size at attempt %d\n",
+                    attempt);
+                break;
+            }
+            msleep(3000);
         }
     }
 
@@ -4207,6 +6260,177 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
      * before any window repair reads this tree. */
     nv_rebar_snatch_all(plan, nplan, false);
     return true;
+}
+
+/*
+ * Link-quality heal gate (boot-7): after the pass, every planned GPU's
+ * link was physically fine and its geometry audited CLEAN - yet all
+ * four failed RM init with a ONE-BIT-flip signature (MMUTest wrote
+ * 0xabcdabcd, read 0xabcdabdd): the re-add storm left GPU links up
+ * but DEGRADED (stuck 2.5GT/s = Gen1, marginal).  The kernel happily
+ * binds on such a link; RM's first heavy MMIO tastes garbage.  So the
+ * pass must PROVE each planned GPU link at full width and its max
+ * supported speed before returning, healing by the only mechanism
+ * that re-trains deterministically: remove endpoint + SBR the bridge
+ * above it + rescan (which also re-places the endpoint), re-check,
+ * bounded rounds.  A GPU whose link stays degraded is logged loudly:
+ * binding it will fail init, and the operator wants to know why.
+ */
+/*
+ * Link width verdict with settling (boot-8 law): returns 1 = full
+ * width, 0 = CONFIRMED degraded (a stable, credible LnkSta reading
+ * below capability), -1 = unreadable/still-training.  -1 must NEVER
+ * be acted on: boot-8's heal gate read the freshly re-added GPUs'
+ * LnkSta as zero mid-retrain, called it degraded, and SBR-healed a
+ * perfect four-at-target end state into unplaced rubble (insmod
+ * ENODEV, GPU-less box).  Only a width reading that stays non-zero
+ * and below capability across the settle window is actionable.
+ * Speed is not judged: these GPUs idle at Gen1 by design.
+ */
+static int nv_rebar_link_state(struct pci_dev *gpu, bool settle)
+{
+    struct pci_dev *up = gpu->bus ? gpu->bus->self : NULL;
+    int gp = pci_find_capability(gpu, PCI_CAP_ID_EXP);
+    int up_pos = up ? pci_find_capability(up, PCI_CAP_ID_EXP) : 0;
+    u32 gcap = 0, gsta = 0, ucap = 0;
+    u32 want_wid;
+    int t, tries = settle ? 8 : 1;
+
+    if (!gp)
+        return 1;                     /* nothing to demand */
+    pci_read_config_dword(gpu, gp + PCI_EXP_LNKCAP, &gcap);
+    want_wid = (gcap & PCI_EXP_LNKCAP_MLW) >> 4;
+    if (up_pos) {
+        pci_read_config_dword(up, up_pos + PCI_EXP_LNKCAP, &ucap);
+        want_wid = min_t(u32, want_wid, (ucap & PCI_EXP_LNKCAP_MLW) >> 4);
+    }
+    if (want_wid == 0)
+        return 1;
+
+    for (t = 0; t < tries; t++) {
+        pci_read_config_dword(gpu, gp + PCI_EXP_LNKSTA, &gsta);
+        if ((gsta & PCI_EXP_LNKSTA_NLW) != 0)
+            break;
+        msleep(2000);
+    }
+    if ((gsta & PCI_EXP_LNKSTA_NLW) == 0)
+        return -1;                    /* unresponsive: hands off */
+
+    return (((gsta & PCI_EXP_LNKSTA_NLW) >> 4) >= want_wid) ? 1 : 0;
+}
+
+static void nv_rebar_links_heal(struct nv_rebar_plan *plan, int nplan)
+{
+    int i;
+
+    for (i = 0; i < nplan; i++) {
+        int round;
+
+        for (round = 0; round < 4; round++) {
+            struct pci_dev *gpu = pci_get_domain_bus_and_slot(
+                                        plan[i].domain, plan[i].bus,
+                                        plan[i].devfn);
+            struct pci_dev *up;
+            int bpos;
+
+            if (gpu == NULL)
+                break;
+            {
+                int st = nv_rebar_link_state(gpu, true);
+
+                if (st != 0) {        /* full OR unreadable: hands off */
+                    if (st < 0)
+                        nv_printf(NV_DBG_ERRORS,
+                            "NVRM: rebar: %s link state unverified (config unresponsive) - not touching it.\n",
+                            pci_name(gpu));
+                    pci_dev_put(gpu);
+                    break;
+                }
+                if (!nv_rebar_bar_placed(gpu, NV_GPU_BAR1)) {
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: %s degraded link AND unplaced BAR1 - placement is not this gate's job, leaving for the operator.\n",
+                        pci_name(gpu));
+                    pci_dev_put(gpu);
+                    break;
+                }
+            }
+            up = gpu->bus && gpu->bus->self ?
+                     pci_dev_get(gpu->bus->self) : NULL;
+            bpos = up ? pci_find_capability(up, PCI_CAP_ID_EXP) : 0;
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: %s link degraded (round %d)%s - SBR + re-enumeration.\n",
+                pci_name(gpu), round + 1,
+                bpos ? "" : " (no bridge to reset)");
+            if (!bpos) {
+                pci_dev_put(gpu);
+                if (up)
+                    pci_dev_put(up);
+                break;
+            }
+            {
+                struct pci_bus *leaf = gpu->bus;
+                u16 bc = 0;
+
+                pci_stop_and_remove_bus_device(gpu);
+
+                pci_read_config_word(up, PCI_BRIDGE_CONTROL, &bc);
+                pci_write_config_word(up, PCI_BRIDGE_CONTROL,
+                                      bc | 0x0040); /* Secondary Bus Reset */
+                msleep(250);
+                pci_write_config_word(up, PCI_BRIDGE_CONTROL, bc);
+                msleep(1500);
+
+                {
+                    int t;
+
+                    for (t = 0; t < 10; t++) {
+                        struct pci_dev *q;
+
+                        pci_rescan_bus(leaf);
+                        msleep(1500);
+                        q = pci_get_domain_bus_and_slot(plan[i].domain,
+                                                        plan[i].bus,
+                                                        plan[i].devfn);
+                        if (q != NULL) {
+                            bool ok = (nv_rebar_link_state(q, false) == 1);
+                            bool placed =
+                                pci_resource_start(q, NV_GPU_BAR1) != 0;
+
+                            pci_dev_put(q);
+                            if (ok && placed)
+                                break;
+                        }
+                        msleep(1500);
+                    }
+                }
+            }
+            pci_dev_put(up);
+        }
+
+        {
+            struct pci_dev *gpu = pci_get_domain_bus_and_slot(
+                                        plan[i].domain, plan[i].bus,
+                                        plan[i].devfn);
+
+            if (gpu != NULL) {
+                int st = nv_rebar_link_state(gpu, true);
+
+                if (st == 0)
+                    nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: WARNING - %s link STILL DEGRADED at pass end; binding this GPU will likely fail RM init. A power cycle resets the switch ports.\n",
+                    pci_name(gpu));
+                else if (st < 0)
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: %s link state UNVERIFIED at pass end (config unresponsive).\n",
+                        pci_name(gpu));
+                else
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: %s link healthy at pass end.\n",
+                        pci_name(gpu));
+                pci_dev_put(gpu);
+            }
+        }
+    }
 }
 
 static void nv_resize_bars_before_bind(void)
@@ -4307,6 +6531,16 @@ static void nv_resize_bars_before_bind(void)
         plan[nplan].domain       = pci_domain_nr(dev->bus);
         plan[nplan].bus          = dev->bus->number;
         plan[nplan].devfn        = dev->devfn;
+        {
+            struct pci_dev *rp_i, *head_i, *dsp_i;
+
+            plan[nplan].dsp_valid = nv_rebar_chain_of(dev, &rp_i, &head_i,
+                                                      &dsp_i);
+            if (plan[nplan].dsp_valid) {
+                plan[nplan].dsp_bus   = dsp_i->bus->number;
+                plan[nplan].dsp_devfn = dsp_i->devfn;
+            }
+        }
         plan[nplan].size_exp     = want_exp;
         plan[nplan].need_program = need_program;
         any_program = any_program || need_program;
@@ -4755,14 +6989,142 @@ static void nv_resize_bars_before_bind(void)
                         plan[i].cmd_saved = false;
                     }
                     nv_rebar_snatch_audio(fresh, true);
-                    nv_rebar_replace_endpoint(fresh);
-                    nv_rebar_snatch_audio(fresh, true);
+                    /*
+                     * NO re-stage (boot-16 law): both deferred GPUs
+                     * were lost to THIS re-stage - an SBR laid on
+                     * links already revived from the repack's reset,
+                     * ~130 s apart: the second SBR of the load never
+                     * retrains (absent after 8 rounds both times),
+                     * and the out-of-band presence rescan that
+                     * resurrected them produced the dirty-bind
+                     * garbage.  Revert is a config-space act: ctrl
+                     * restored above, geometry left as found.  A
+                     * device that cannot reach its reverted
+                     * placement fails its row closed.
+                     */
                     nv_printf(NV_DBG_ERRORS,
-                        "NVRM: rebar: %s reverted to %lldM and re-placed.\n",
+                        "NVRM: rebar: %s reverted to %lldM without re-stage (link law).\n",
                         pci_name(fresh),
                         (u64)pci_rebar_size_to_bytes(rev_exp) >> 20);
                 }
                 pci_dev_put(fresh);
+            }
+
+            /*
+             * Fail-closed invariant: every planned device must be
+             * PRESENT in the tree at the end of the pass, whatever
+             * geometry it landed at.  Boot-6: the verify-stage repack
+             * tore the endpoints down and failed to re-add them, and
+             * the "leave it out of the tree" policy above - written
+             * when a later re-enumeration was the recovery - left the
+             * machine GPU-less for good (nvidia init -ENODEV, no
+             * driver, no console).  The proven re-enumeration lever
+             * is remove-DSP + rescan-its-bus; DSP identities were
+             * captured into the plans at pass entry precisely for
+             * this moment, when the plan devices are gone.
+             */
+            {
+                int round, any_absent = 1;
+
+                for (round = 0; round < 3 && any_absent; round++) {
+                    any_absent = 0;
+                    for (i = 0; i < nplan; i++) {
+                        struct pci_dev *q, *d;
+                        struct pci_bus *b;
+
+                        q = pci_get_domain_bus_and_slot(plan[i].domain,
+                                                        plan[i].bus,
+                                                        plan[i].devfn);
+                        if (q) {
+                            pci_dev_put(q);
+                            continue;
+                        }
+                        any_absent = 1;
+                        nv_printf(NV_DBG_ERRORS,
+                            "NVRM: rebar: %04x:%02x:%02x.%x absent at pass end - forcing re-enumeration (round %d).\n",
+                            plan[i].domain, plan[i].bus,
+                            PCI_SLOT(plan[i].devfn),
+                            PCI_FUNC(plan[i].devfn), round + 1);
+                        /*
+                         * Graduated levers (boot-12 law): the lever
+                         * must be the SMALLEST bridge that can bring
+                         * the device back.  Removing the branch DSP
+                         * (02:08) triggered a kernel re-allocation of
+                         * the WHOLE chain that un-placed the verified
+                         * 05 BAR1 - collateral nobody else had
+                         * touched.  Round 0: rescan the leaf bus in
+                         * place.  Round 1+: remove the device's own
+                         * slot-parent bridge (bus->self - one GPU per
+                         * slot on this fabric) and rescan its bus;
+                         * window churn stays inside that slot.
+                         * Last resort: the legacy chain-DSP lever.
+                         */
+                        b = pci_find_bus(plan[i].domain, plan[i].bus);
+                        if (round == 0) {
+                            if (b != NULL) {
+                                nv_printf(NV_DBG_ERRORS,
+                                    "NVRM: rebar: presence restore: rescanning bus %02x in place.\n",
+                                    b->number);
+                                pci_rescan_bus(b);
+                                msleep(1500);
+                            }
+                            continue;
+                        }
+                        d = (b != NULL && b->self != NULL) ?
+                                pci_dev_get(b->self) : NULL;
+                        if (d != NULL) {
+                            struct pci_bus *pb = d->bus;
+
+                            if (nv_rebar_churned_under(plan, nplan,
+                                                       d)) {
+                                /* Removing the slot parent drops the
+                                 * link AGAIN - the second generation
+                                 * is precisely the 0xabcdabdd /
+                                 * device-lost mechanism of boots
+                                 * 13-17.  Absent means absent. */
+                                nv_printf(NV_DBG_ERRORS,
+                                    "NVRM: rebar: presence restore: slot-parent lever REFUSED for %04x:%02x:%02x.%x - its single link generation is spent (link-death law): device stays out.\n",
+                                    plan[i].domain, plan[i].bus,
+                                    PCI_SLOT(plan[i].devfn),
+                                    PCI_FUNC(plan[i].devfn));
+                                pci_dev_put(d);
+                                continue;
+                            }
+                            nv_rebar_churn_under(plan, nplan, d);
+                            nv_printf(NV_DBG_ERRORS,
+                                "NVRM: rebar: presence restore: removing slot parent %s (round %d).\n",
+                                pci_name(d), round + 1);
+                            nv_rebar_unpin_under_bridge(d);
+                            pci_stop_and_remove_bus_device(d);
+                            pci_dev_put(d);
+                            msleep(3000);
+                            pci_rescan_bus(pb);
+                            msleep(1500);
+                            continue;
+                        }
+                        /*
+                         * NO chain-level lever (boot-12/13/14 law):
+                         * removing the branch DSP (02:08) made the
+                         * kernel re-add the whole subtree with a
+                         * fresh window repack every single time -
+                         * stomping the verified siblings' slots (the
+                         * 4200000000 aliases) and un-placing verified
+                         * BAR1s - and it never once brought back a
+                         * device the slot-parent lever had failed.
+                         * A device that stays absent stays absent:
+                         * the pass fails closed around it.
+                         */
+                        if (round >= 1 && b == NULL)
+                            nv_printf(NV_DBG_ERRORS,
+                                "NVRM: rebar: presence restore: bus %02x released - no chain-level lever (law): device stays out, pass fails closed.\n",
+                                plan[i].bus);
+                    }
+                    if (any_absent)
+                        msleep(2000);
+                }
+                if (any_absent)
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: WARNING - planned devices still absent after presence recovery; box needs a reboot before further passes.\n");
             }
             pci_unlock_rescan_remove();
 
@@ -4784,6 +7146,40 @@ static void nv_resize_bars_before_bind(void)
                     pci_rebar_size_to_bytes(plan[i].size_exp) >> 20);
                 pci_dev_put(fresh);
             }
+        }
+    }
+
+    /* Link-quality heal gate before hand-off: bind follows this return
+     * immediately, and a CONFIRMED width-degraded link passes every
+     * resource audit yet can fail RM init (boot-7b).  Boot-8 law: the
+     * gate may only act when the pass ENDED fully good.  A pass that
+     * went through revert is still shaking its fabric; its end state
+     * is the best this boot will get; and heal firing there - on
+     * mid-retrain LnkSta reads of zero - SBR'd a perfect four-GPUs-
+     * at-target end state into unplaced rubble (insmod ENODEV).  The
+     * state reader itself now treats unreadable as hands-off too. */
+    if (!abort) {
+        bool end_all_good = true;
+
+        for (i = 0; i < nplan; i++) {
+            struct pci_dev *fresh = pci_get_domain_bus_and_slot(
+                                        plan[i].domain, plan[i].bus,
+                                        plan[i].devfn);
+
+            if (fresh == NULL ||
+                !nv_rebar_geometry_ok(fresh, plan[i].size_exp) ||
+                !nv_rebar_all_decoded_bars_placed(fresh, &plan[i]))
+                end_all_good = false;
+            if (fresh != NULL)
+                pci_dev_put(fresh);
+        }
+        if (end_all_good) {
+            pci_lock_rescan_remove();
+            nv_rebar_links_heal(plan, nplan);
+            pci_unlock_rescan_remove();
+        } else {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: end state incomplete - link heal gate SKIPPED (reverted tree stays untouched).\n");
         }
     }
 
@@ -4840,30 +7236,22 @@ static void nv_resize_bars_before_bind(void)
                 pci_dev_put(fresh);
                 break;
             }
+            /*
+             * FAIL CLOSED (boot-13/14 law): this re-place ran twice
+             * and produced the same corpse both times - a
+             * replace_endpoint against the device's own slot bridge
+             * late in the pass, whose link then never retrained
+             * (05:00.0 lost for the boot, both times, the 08 bind
+             * poison correlated).  Aliases are already resolved
+             * without churn by nv_rebar_aliased_bar1; anything still
+             * bad here simply keeps its current geometry and fails
+             * its row.  The pass is judged elsewhere.
+             */
             nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: %s final state bad (kernel churned after "
-                "the last verify) - re-placing at %lldM (try %d).\n",
-                pci_name(fresh),
-                (u64)pci_rebar_size_to_bytes(plan[i].size_exp) >> 20,
-                try + 1);
-            {
-                struct nv_rebar_ep ep = plan[i].boot_ep;
-                u64 ask = pci_rebar_size_to_bytes(plan[i].size_exp);
-
-                if (ep.need64 >= plan[i].boot_bar1_sz)
-                    ep.need64 -= plan[i].boot_bar1_sz;
-                ep.need64 += ask;
-                ep.align64 = max((u64)SZ_1M, ask);
-                ep.need32 = 0;      /* mem side proven healthy; pref only */
-                ep.align32 = 0;
-                ep.leaf = fresh->bus->self;
-
-                nv_rebar_collect_occupied(plan[i].domain);
-                if (nv_rebar_repair_one(fresh, &ep) == 0)
-                    nv_rebar_replace_endpoint(fresh);
-            }
+                "NVRM: rebar: %s final state bad - NOT re-placing (link-death law): row fails closed.\n",
+                pci_name(fresh));
             pci_dev_put(fresh);
-            msleep(1500);
+            break;
         }
     }
     pci_unlock_rescan_remove();
