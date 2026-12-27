@@ -146,6 +146,7 @@
 #include <kernel/gpu/conf_compute/ccsl.h>
 
 #include "gpu/gpu_fabric_probe.h"
+#include "nvrm_registry.h"
 #include <kernel/gpu/mmu/vidmem_access_bit_buffer.h>
 #include <class/clc763.h>
 
@@ -5693,6 +5694,8 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
     RmPhysAddr dynBar1DmaBase = 0;
     NvBool dynBar1Mapped = NV_FALSE;
     NvBool bDynBar1Unwindowed = NV_FALSE;
+    NvU64  dynBar1PolicyCap = 0;
+    NvU32  dynBar1WindowMaxMB = 0;
     NvU32 peerId = 0;
     NvBool isSliSupported = NV_FALSE;
     NvBool isPeerSupported = NV_FALSE;
@@ -5942,8 +5945,33 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         // stock.  Windowable allocations keep the strict Method-3 window +
         // budget contract (requirement 6's oversubscription refusal stands).
         //
-        if (dynamicAllocSize > kbusGetPciBarSize(
-                GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1))
+        // Policy extension (same law, boot-35): RMDynBar1WindowMaxMB lowers
+        // the threshold BELOW the owner BAR1: every allocation above it is
+        // treated exactly like a never-windowable one.  Rationale: eager
+        // whole-allocation mirroring means each card's BAR1 must be able to
+        // hold a window for every buffer of every peer, so a set of
+        // individually-fitting buffers (per-GPU weight/KV shards of a
+        // tensor-split job, each ~7 G) cannot all be windowed at once and
+        // the budget check OOMs the allocations - BAR1 capping cudaMalloc
+        // again, just through the budget side.  The operator declares which
+        // size class is local-only policy; small hot buffers (compute,
+        // activations, all-reduce scratch - what P2P traffic actually
+        // touches) keep real windows.  0/unset = disabled = the strict
+        // requirement-6 budget of boot-31.
+        //
+        dynBar1PolicyCap = kbusGetPciBarSize(
+                     GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1);
+
+        (void) osReadRegistryDword(pAdjustedMemDesc->pGpu,
+                                   NV_REG_STR_RM_DYN_BAR1_WINDOW_MAX_MB,
+                                   &dynBar1WindowMaxMB);
+        if ((dynBar1WindowMaxMB != 0) &&
+            (((NvU64)dynBar1WindowMaxMB << 20) < dynBar1PolicyCap))
+        {
+            dynBar1PolicyCap = (NvU64)dynBar1WindowMaxMB << 20;
+        }
+
+        if (dynamicAllocSize > dynBar1PolicyCap)
         {
             extern NvBool nv_dynbar1_log_ratelimit(void);
 
@@ -5958,11 +5986,10 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
             if (nv_dynbar1_log_ratelimit())
             {
                 NV_PRINTF(LEVEL_ERROR,
-                          "METHOD3: GPU%u alloc 0x%llx is never windowable "
-                          "(exceeds owner BAR1 0x%llx): mirror mapped without "
-                          "a window (peer access will fault, alloc valid) v4\n",
+                          "METHOD3: GPU%u alloc 0x%llx exceeds window policy cap 0x%llx (BAR1 0x%llx): mirror mapped without a window (peer access will fault, alloc valid) v4\n",
                           gpuGetInstance(pAdjustedMemDesc->pGpu),
                           dynamicAllocSize,
+                          dynBar1PolicyCap,
                           kbusGetPciBarSize(
                               GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1));
             }

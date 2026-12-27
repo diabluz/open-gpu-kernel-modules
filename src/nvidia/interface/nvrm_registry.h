@@ -1202,6 +1202,7 @@
 // on hosts with BAR1<FB GeForce cards the mailbox path is a known-bad state.
 //
 #define NV_REG_STR_RM_DYN_BAR1_P2P_ENABLE                   "RMDynBar1P2PEnable"
+#define NV_REG_STR_RM_DYN_BAR1_WINDOW_MAX_MB                "RMDynBar1WindowMaxMB"
 
 //
 // Type: DWORD
