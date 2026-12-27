@@ -644,9 +644,13 @@ NV_STATUS uvm_va_range_map_rm_allocation(uvm_va_range_t *va_range,
                 dynbar1->map_params = *map_rm_params;
                 ext_gpu_map->dynbar1 = dynbar1;
 
-                UVM_INFO_PRINT("dynamic BAR1 P2P: peer mapping [0x%llx, 0x%llx] on %s marked demand-window eligible (tables %lluK)\n",
-                               node->start, node->end, uvm_gpu_name(mapping_gpu),
-                               vec_page_size / 1024);
+                // DBG-gated (boot-49 hygiene): one line per over-cap peer
+                // mapping per accessor floods the console on every model
+                // swap of a tensor-split supervisor; same treatment as the
+                // per-slide lines (boot-44). Census via uvm_debug_prints.
+                UVM_DBG_PRINT("dynamic BAR1 P2P: peer mapping [0x%llx, 0x%llx] on %s marked demand-window eligible (tables %lluK)\n",
+                              node->start, node->end, uvm_gpu_name(mapping_gpu),
+                              vec_page_size / 1024);
             }
         }
     }

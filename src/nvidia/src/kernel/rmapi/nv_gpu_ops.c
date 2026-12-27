@@ -3982,6 +3982,28 @@ _nvGpuOpsDynBar1BudgetRelease(OBJGPU *pRemoteGpu, NvU64 size)
     g_dynBar1P2PRemoteWindowCount[remoteInst]--;
 }
 
+// True when the allocation already has a record created in demand mode.
+// Mode is fixed at record creation (the eager path's mode-flip guard is the
+// proof), so later fetches must follow the record, not the size-vs-cap
+// comparison that selected the mode on the first call (M5 demotion: an
+// under-cap map demoted by aperture exhaustion must keep using the demand
+// path for its remaining chunks and all fault fetches).
+static NvBool
+_nvGpuOpsDynBar1IsDemandRecord(subDeviceDesc *rmSubDevice, NvHandle hMemory)
+{
+    gpuDynBar1P2PMapping *pMap;
+    NvBool                bDemand;
+
+    if ((rmSubDevice == NULL) || (rmSubDevice->pDynBar1Mutex == NULL))
+        return NV_FALSE;
+
+    portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+    pMap = _nvGpuOpsDynBar1Find(rmSubDevice, hMemory);
+    bDemand = ((pMap != NULL) && pMap->bDemand);
+    portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
+    return bDemand;
+}
+
 // Creation is called by nvGpuOpsGetExternalAllocPtesOrPhysAddrs(), which owns
 // the RMAPI lock and all GPU locks.  Do not acquire another lock set here.
 static NV_STATUS
@@ -4683,6 +4705,12 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
             pMap->bEvictPending = NV_TRUE;
             if (nv_dynbar1_log_ratelimit())
             {
+                // LAW (boot-51): the ERROR tier IS the census tier - RM
+                // NV_PRINTF(LEVEL_INFO) never reaches syslog in the release
+                // profile (boot-51 proved it: full demand run, zero lines in
+                // dmesg with this print at INFO).  Routine slides stay ERROR
+                // so DEMANDWIN stays greppable; the anti-flood job belongs
+                // to nv_dynbar1_log_ratelimit (10/5s), not to the level.
                 NV_PRINTF(LEVEL_ERROR,
                           "DEMANDWIN: GPU%u->GPU%u hMem 0x%x request "
                           "0x%llx+0x%llx outside live window 0x%llx+0x%llx "
@@ -6404,7 +6432,12 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
             dynBar1PolicyCap = (NvU64)dynBar1WindowMaxMB << 20;
         }
 
-        if (dynamicAllocSize > dynBar1PolicyCap)
+        // M5: a record created in demand mode (over-cap, or under-cap
+        // demoted by aperture exhaustion below) routes by RECORD, not by
+        // size-vs-cap, for every later chunk map and fault fetch.
+        if ((dynamicAllocSize > dynBar1PolicyCap) ||
+            _nvGpuOpsDynBar1IsDemandRecord(vaSpace->device->rmSubDevice,
+                                           hMemory))
         {
             extern NvBool nv_dynbar1_log_ratelimit(void);
             NvBool bDemandFetch = NV_FALSE;
@@ -6480,11 +6513,59 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                                                  pAdjustedMemDesc,
                                                  hMemory,
                                                  &dynBar1DmaBase);
-            if (status != NV_OK)
-                goto freeGpaMemdesc;
+            if ((status == NV_ERR_INSUFFICIENT_RESOURCES) &&
+                (pGpuExternalMappingInfo != NULL))
+            {
+                NvU32 demoteKnob = 0;
 
-            // IOVA zero is valid; do not use the address as a mode flag.
-            dynBar1Mapped = NV_TRUE;
+                // M5: the eager whole-allocation window was refused by the
+                // aperture budget.  Law v4 says an ALLOCATION may never fail
+                // for want of BAR1 - only ACCESS may, and it does via the
+                // demand tier.  With RMDynBar1DemandWindow armed, demote the
+                // mapping to a demand record instead of erroring: the map
+                // succeeds windowless with marker PTEs, UVM's content probe
+                // tags it demand-eligible exactly as for an over-cap
+                // allocation, and only ranges actually touched page through
+                // the demand/slide machinery.  Without the knob - or for a
+                // phys-addrs consumer, which has no marker encoding - the
+                // budget refusal propagates exactly as before.
+                (void) osReadRegistryDword(pAdjustedMemDesc->pGpu,
+                                           NV_REG_STR_RM_DYN_BAR1_DEMAND_WINDOW,
+                                           &demoteKnob);
+                if (demoteKnob == 0)
+                    goto freeGpaMemdesc;
+
+                NV_PRINTF(LEVEL_ERROR,
+                          "DYNBAR1: GPU%u->GPU%u hMem 0x%x alloc 0x%llx under cap but aperture full - demoted to demand tier (v5)\n",
+                          gpuGetInstance(pMappingGpu),
+                          gpuGetInstance(pAdjustedMemDesc->pGpu),
+                          hMemory, dynamicAllocSize);
+
+                status = _nvGpuOpsDynBar1DemandGet(
+                             vaSpace->device->rmSubDevice, pMappingGpu,
+                             pAdjustedMemDesc->pGpu, pAdjustedMemDesc,
+                             hMemory, NV_FALSE, offset, size,
+                             dynBar1PolicyCap, NV_FALSE,
+                             &dynBar1DmaBase, &dynBar1WinOff,
+                             &dynBar1WinLen,
+                             &pGpuExternalMappingInfo->demandEvictBase,
+                             &pGpuExternalMappingInfo->demandEvictLength);
+                if (status != NV_OK)
+                    goto freeGpaMemdesc;
+
+                // A map-time fetch on the fresh demand record returns
+                // marker PTEs (winLen 0), same encoding as the over-cap path.
+                bDynBar1Unwindowed = NV_TRUE;
+            }
+            else if (status != NV_OK)
+            {
+                goto freeGpaMemdesc;
+            }
+            else
+            {
+                // IOVA zero is valid; do not use the address as a mode flag.
+                dynBar1Mapped = NV_TRUE;
+            }
         }
     }
 
