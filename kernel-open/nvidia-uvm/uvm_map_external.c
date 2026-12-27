@@ -88,6 +88,45 @@ typedef struct
 // some benchmarking on more systems though.
 #define MAX_PTE_BUFFER_SIZE ((size_t)96 * 1024)
 
+//
+// dynamic BAR1 P2P tier-2 (RMDynBar1DemandWindow).
+//
+// When RM declines a BAR1 window for a peer vidmem allocation that exceeds
+// the window policy cap, it installs marker (all-invalid) PTEs instead of
+// real ones (law v4 containment). UVM detects such a mapping by observing
+// that every PTE RM returned for it at map time is zero, and remembers what
+// is needed to re-query PTEs page-by-page later. The first GR fault fetches
+// PTEs through RM's demand path, which materializes a single window for the
+// mapping (extended to the policy cap); faults inside that window are then
+// served without remapping. A refused demand (budget or window outside the
+// touched range) fails the mapping closed permanently: its PTEs stay
+// invalid and later faults take the pre-existing contained-fatal path,
+// identical to a demand-disabled boot.
+//
+typedef struct uvm_ext_map_dynbar1_struct {
+    bool demand_failed;             // RM refused; stop asking (fail closed)
+    NvU64 map_offset;               // offset of base.node.start in the alloc
+    uvm_map_rm_params_t map_params; // RM mapping attributes for PTE queries
+} uvm_ext_map_dynbar1_t;
+
+static uvm_ext_map_dynbar1_t *uvm_ext_map_dynbar1_clone(const uvm_ext_map_dynbar1_t *src,
+                                                        NvU64 map_offset)
+{
+    uvm_ext_map_dynbar1_t *dst = uvm_kvmalloc_zero(sizeof(*dst));
+
+    if (!dst)
+        return NULL;
+
+    // demand_failed is intentionally not copied across a split: the split
+    // halves are new mappings with their own fault patterns. It is never set
+    // before the first fault on the original, and splits of a mapping with
+    // faults are not expected; keeping both halves eligible is the safe
+    // direction (refusals re-close each half independently).
+    dst->map_offset = map_offset;
+    dst->map_params = src->map_params;
+    return dst;
+}
+
 static NV_STATUS uvm_pte_buffer_init(uvm_va_range_t *va_range,
                                      uvm_gpu_t *gpu,
                                      const uvm_map_rm_params_t *map_rm_params,
@@ -277,6 +316,10 @@ static NV_STATUS copy_ptes(uvm_page_tree_t *tree,
 //
 // If the mapped range ends on range_node->end, a TLB invalidate for upgrade is
 // also issued.
+//
+// b_all_zero_ptes (optional): once true it stays true only while every PTE
+// RM returned for the mapped extent is all-zero (marker form, see the
+// dynamic BAR1 P2P tier-2 comment above).
 static NV_STATUS map_rm_pt_range(uvm_page_tree_t *tree,
                                  uvm_page_table_range_t *pt_range,
                                  uvm_pte_buffer_t *pte_buffer,
@@ -285,7 +328,8 @@ static NV_STATUS map_rm_pt_range(uvm_page_tree_t *tree,
                                  NvU64 map_start,
                                  NvU64 map_offset,
                                  uvm_tracker_t *tracker,
-                                 bool *need_l2_invalidate_out)
+                                 bool *need_l2_invalidate_out,
+                                 bool *b_all_zero_ptes)
 {
     uvm_gpu_phys_address_t pte_addr;
     NvU64 page_size = pt_range->page_size;
@@ -321,6 +365,25 @@ static NV_STATUS map_rm_pt_range(uvm_page_tree_t *tree,
         status = uvm_pte_buffer_get(pte_buffer, mem_handle, map_offset, map_size, &pte_bits, &need_l2_invalidate);
         if (status != NV_OK)
             return status;
+
+        if (b_all_zero_ptes && *b_all_zero_ptes) {
+            bool chunk_all_zero = true;
+            size_t p, q;
+
+            for (p = 0; p < num_ptes && chunk_all_zero; p++) {
+                const NvU64 *pte = pte_bits + p * (pte_size / sizeof(NvU64));
+
+                for (q = 0; q < pte_size / sizeof(NvU64); q++) {
+                    if (pte[q] != 0) {
+                        chunk_all_zero = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!chunk_all_zero)
+                *b_all_zero_ptes = false;
+        }
 
         if (need_l2_invalidate)
             *need_l2_invalidate_out = true;
@@ -438,6 +501,22 @@ NV_STATUS uvm_va_range_map_rm_allocation(uvm_va_range_t *va_range,
                IS_ALIGNED(node->end + 1, mem_info->pageSize) &&
                IS_ALIGNED(map_offset, mem_info->pageSize));
 
+    // dynamic BAR1 P2P tier-2: for a cross-GPU vidmem mapping, probe whether
+    // RM returns the marker (all-zero) PTE form for this allocation (the
+    // over-cap demand-window case). When it does, the mapping's page tables
+    // are built with 4K pages on purpose: HW reports an invalid entry at the
+    // 2M big-page level as a NON-replayable FAULT_PDE (RM's Xid-31
+    // containment path, unreachable by fault service), while an invalid 4K
+    // entry is delivered as a replayable INVALID_PTE fault - the only form
+    // the demand-window service can consume. Other mappings keep the
+    // allocation page size and skip the scan.
+    bool b_demand_candidate = ext_gpu_map &&
+                              ext_gpu_map->mem_handle &&
+                              (ext_gpu_map->owning_gpu != mapping_gpu) &&
+                              !ext_gpu_map->is_sysmem &&
+                              !ext_gpu_map->is_egm &&
+                              !ext_gpu_map->is_fabricmem;
+
     status = uvm_pte_buffer_init(va_range,
                                  mapping_gpu,
                                  map_rm_params,
@@ -446,7 +525,51 @@ NV_STATUS uvm_va_range_map_rm_allocation(uvm_va_range_t *va_range,
                                  &pte_buffer);
     if (status != NV_OK)
         return status;
-    
+
+    NvU64 vec_page_size = mem_info->pageSize;
+
+    if (b_demand_candidate) {
+        NvU64 *probe_ptes;
+        bool probe_l2;
+        bool probe_zero;
+        NvU32 probe_pte_size = uvm_mmu_pte_size(page_tree, mem_info->pageSize);
+        NvU32 q;
+
+        status = uvm_pte_buffer_get(&pte_buffer,
+                                    ext_gpu_map->mem_handle->rm_handle,
+                                    map_offset,
+                                    mem_info->pageSize,
+                                    &probe_ptes,
+                                    &probe_l2);
+        if (status != NV_OK)
+            goto out;
+
+        probe_zero = true;
+        for (q = 0; q < probe_pte_size / sizeof(NvU64); q++) {
+            if (probe_ptes[q] != 0) {
+                probe_zero = false;
+                break;
+            }
+        }
+
+        if (!probe_zero) {
+            // RM served a real window PTE: this is an eager mapping.
+            b_demand_candidate = false;
+        }
+        else if (mem_info->pageSize != UVM_PAGE_SIZE_4K) {
+            uvm_pte_buffer_deinit(&pte_buffer);
+            status = uvm_pte_buffer_init(va_range,
+                                         mapping_gpu,
+                                         map_rm_params,
+                                         uvm_range_tree_node_size(node),
+                                         UVM_PAGE_SIZE_4K,
+                                         &pte_buffer);
+            if (status != NV_OK)
+                return status;
+            vec_page_size = UVM_PAGE_SIZE_4K;
+        }
+    }
+
     // Initialize L2 invalidation flag
     if (ext_gpu_map) 
         ext_gpu_map->need_l2_invalidate_at_unmap = false;
@@ -459,39 +582,70 @@ NV_STATUS uvm_va_range_map_rm_allocation(uvm_va_range_t *va_range,
     status = uvm_page_table_range_vec_init(page_tree,
                                            node->start,
                                            uvm_range_tree_node_size(node),
-                                           mem_info->pageSize,
+                                           vec_page_size,
                                            UVM_PMM_ALLOC_FLAGS_EVICT,
                                            pt_range_vec);
     if (status != NV_OK)
         goto out;
 
     addr = node->start;
-    for (i = 0; i < pt_range_vec->range_count; i++) {
-        pt_range = &pt_range_vec->ranges[i];
-        need_l2_invalidate = false;
+    {
+        // dynamic BAR1 P2P tier-2: confirm the marker form across the whole
+        // extent before tagging the mapping demand-eligible (the probe above
+        // only checked the first page; RM is all-or-nothing per allocation,
+        // this guards against a mixed surprise).
+        bool b_zero_ptes = b_demand_candidate;
+        bool *b_all_zero_ptes = b_demand_candidate ? &b_zero_ptes : NULL;
 
-        // External allocations track pushes in their own trackers. User channel
-        // mappings don't have their own trackers, so for those the local tracker
-        // is used.
-        status = map_rm_pt_range(page_tree,
-                                 pt_range,
-                                 &pte_buffer,
-                                 node,
-                                 ext_gpu_map ? ext_gpu_map->mem_handle->rm_handle : 0,
-                                 addr,
-                                 map_offset,
-                                 tracker,
-                                 &need_l2_invalidate);
-        if (status != NV_OK)
-            goto out;
+        for (i = 0; i < pt_range_vec->range_count; i++) {
+            pt_range = &pt_range_vec->ranges[i];
+            need_l2_invalidate = false;
 
-        size = uvm_page_table_range_size(pt_range);
-        addr += size;
-        map_offset += size;
+            // External allocations track pushes in their own trackers. User channel
+            // mappings don't have their own trackers, so for those the local tracker
+            // is used.
+            status = map_rm_pt_range(page_tree,
+                                     pt_range,
+                                     &pte_buffer,
+                                     node,
+                                     ext_gpu_map ? ext_gpu_map->mem_handle->rm_handle : 0,
+                                     addr,
+                                     map_offset,
+                                     tracker,
+                                     &need_l2_invalidate,
+                                     b_all_zero_ptes);
+            if (status != NV_OK)
+                goto out;
 
-        if(need_l2_invalidate) {
-            UVM_ASSERT(ext_gpu_map);
-            ext_gpu_map->need_l2_invalidate_at_unmap = true;
+            size = uvm_page_table_range_size(pt_range);
+            addr += size;
+            map_offset += size;
+
+            if(need_l2_invalidate) {
+                UVM_ASSERT(ext_gpu_map);
+                ext_gpu_map->need_l2_invalidate_at_unmap = true;
+            }
+        }
+
+        if (b_demand_candidate && b_zero_ptes) {
+            uvm_ext_map_dynbar1_t *dynbar1 = uvm_kvmalloc_zero(sizeof(*dynbar1));
+
+            if (!dynbar1) {
+                // Not fatal for the mapping: without the state it behaves
+                // exactly like a demand-disabled boot (markers contain the
+                // faults). Complain once.
+                UVM_ERR_PRINT("Out of memory tagging demand-window peer mapping [0x%llx, 0x%llx]\n",
+                              node->start, node->end);
+            }
+            else {
+                dynbar1->map_offset = map_rm_params->map_offset;
+                dynbar1->map_params = *map_rm_params;
+                ext_gpu_map->dynbar1 = dynbar1;
+
+                UVM_INFO_PRINT("dynamic BAR1 P2P: peer mapping [0x%llx, 0x%llx] on %s marked demand-window eligible (tables %lluK)\n",
+                               node->start, node->end, uvm_gpu_name(mapping_gpu),
+                               vec_page_size / 1024);
+            }
         }
     }
 
@@ -736,6 +890,18 @@ static NV_STATUS uvm_ext_gpu_map_split(uvm_range_tree_t *tree,
     new->is_egm = existing_map->is_egm;
     new->is_fabricmem = existing_map->is_fabricmem;
     new->need_l2_invalidate_at_unmap = existing_map->need_l2_invalidate_at_unmap;
+
+    // dynamic BAR1 P2P tier-2: the upper half keeps demand eligibility with
+    // its own window state (its faults may be refused independently).
+    if (existing_map->dynbar1) {
+        new->dynbar1 = uvm_ext_map_dynbar1_clone(existing_map->dynbar1,
+                                                 existing_map->dynbar1->map_offset +
+                                                 (new_start - existing_map->base.node.start));
+        if (!new->dynbar1) {
+            uvm_kvfree(new);
+            return NV_ERR_NO_MEMORY;
+        }
+    }
 
     // Initialize the new ext_gpu_map tracker as a copy of the existing_map tracker.
     // This way, any operations on any of the two ext_gpu_maps will be able to
@@ -1241,6 +1407,9 @@ static uvm_gpu_t *uvm_ext_gpu_map_free_internal(uvm_ext_gpu_map_t *ext_gpu_map)
     if (ext_gpu_map->mem_handle)
         nv_kref_put(&ext_gpu_map->mem_handle->ref_count, uvm_release_rm_handle);
 
+    uvm_kvfree(ext_gpu_map->dynbar1);
+    ext_gpu_map->dynbar1 = NULL;
+
     owning_gpu = ext_gpu_map->owning_gpu;
     uvm_kvfree(ext_gpu_map);
 
@@ -1271,6 +1440,7 @@ void uvm_ext_gpu_map_destroy(uvm_va_range_external_t *external_range,
     // steps. So, if it has not been inserted yet, there is nothing to clean up. Just
     // free the memory.
     if (RB_EMPTY_NODE(&ext_gpu_map->base.node.rb_node)) {
+        uvm_kvfree(ext_gpu_map->dynbar1);
         uvm_kvfree(ext_gpu_map->mem_handle);
         uvm_kvfree(ext_gpu_map);
         return;
@@ -1383,4 +1553,272 @@ NV_STATUS uvm_api_unmap_external(UVM_UNMAP_EXTERNAL_PARAMS *params, struct file 
 {
     uvm_va_space_t *va_space = uvm_va_space_get(filp);
     return uvm_unmap_external(va_space, params->base, params->length, &params->gpuUuid);
+}
+
+//
+// dynamic BAR1 P2P tier-2 (RMDynBar1DemandWindow) demand-window fault
+// service. See the header comment in uvm_map_external.h.
+//
+// Servicing one faulting mapping page:
+//   1. Query the single PTE covering the faulted page from RM with
+//      bDynBar1DemandFetch set. RM uses the mapping's live BAR1 window if it
+//      covers the page, or materializes one (extended to the policy cap) on
+//      the first touch, and returns window-relative peer PTEs.
+//   2. Write the PTE into the accessor's page table and TLB-invalidate the
+//      page (an upgrade, so no membar is needed between write and
+//      invalidate; copy_ptes handles both in one push).
+//   3. Order the batch's fault replay behind the push (out_tracker).
+//
+// Any refusal (RM policy, zero PTEs returned, write failure) permanently
+// closes demand service for this mapping. Its marker PTEs stay in place and
+// subsequent faults take the pre-existing contained-fatal path with no
+// further RM calls, matching demand-disabled behavior.
+//
+NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
+                                           uvm_gpu_t *gpu,
+                                           NvU64 fault_addr,
+                                           uvm_tracker_t *out_tracker,
+                                           NvU64 *chunk_start_out,
+                                           NvU64 *chunk_end_out)
+{
+    uvm_va_range_t *va_range;
+    uvm_ext_gpu_map_t *ext_map;
+    uvm_gpu_va_space_t *gpu_va_space;
+    uvm_page_tree_t *page_tree;
+    uvm_page_table_range_vec_t *pt_range_vec;
+    uvm_page_table_range_t *pt_range;
+    uvm_range_tree_node_t *node;
+    uvm_range_tree_node_t inv_node = { };
+    UvmGpuExternalMappingInfo mapping_info = { };
+    NvU64 *pte_bits;
+    NvU64 chunk_start, chunk_end, chunk_size;
+    NvU64 alloc_offset, cursor;
+    NvU64 page_size;
+    NvU64 num_ptes;
+    NvU32 pte_size;
+    size_t entry_index, r;
+    NV_STATUS status;
+
+    uvm_assert_rwsem_locked_read(&va_space->lock);
+
+    va_range = uvm_va_space_iter_first(va_space, fault_addr, fault_addr);
+    if (!va_range || (va_range->type != UVM_VA_RANGE_TYPE_EXTERNAL))
+        return NV_ERR_INVALID_ADDRESS;
+
+    ext_map = uvm_va_range_ext_gpu_map(uvm_va_range_to_external(va_range), gpu, fault_addr);
+    if (!ext_map || !ext_map->dynbar1 || ext_map->dynbar1->demand_failed)
+        return NV_ERR_INVALID_ADDRESS;
+
+    gpu_va_space = uvm_gpu_va_space_get(va_space, gpu);
+    if (!gpu_va_space)
+        return NV_ERR_INVALID_ADDRESS;
+
+    page_tree = &gpu_va_space->page_tables;
+    pt_range_vec = &ext_map->base.pt_range_vec;
+    node = &ext_map->base.node;
+    page_size = pt_range_vec->page_size;
+    pte_size = uvm_mmu_pte_size(page_tree, page_size);
+
+    UVM_ASSERT(ext_map->mem_handle);
+
+    //
+    // Fill granularity is one 2 MB block: it matches the windowing
+    // granularity on the RM side and the page-table extent granularity of
+    // the 4K demand tables (one PTE table per 2 MB). Every fault therefore
+    // installs the entire block, and faults arrive one 2 MB block apart.
+    //
+    chunk_start = UVM_ALIGN_DOWN(fault_addr, UVM_PAGE_SIZE_2M);
+    if (chunk_start < node->start)
+        chunk_start = node->start;
+    chunk_end = chunk_start + UVM_PAGE_SIZE_2M;
+    if (chunk_end > node->end + 1)
+        chunk_end = node->end + 1;
+    chunk_size = chunk_end - chunk_start;
+
+    if (!IS_ALIGNED(chunk_size, page_size)) {
+        // A demand mapping's node boundaries are allocation-page multiples
+        // (>= 2 MB), so this cannot truncate mid-block. If it somehow does,
+        // leave the mapping untouched (contained path handles it).
+        return NV_ERR_INVALID_ADDRESS;
+    }
+
+    num_ptes = chunk_size / page_size;
+
+    pte_bits = uvm_kvmalloc(num_ptes * pte_size);
+    if (!pte_bits)
+        return NV_ERR_NO_MEMORY;    // transient; mapping stays armed
+
+    // Locate the page table range and entry covering the block start. The
+    // vec's ranges tile [node->start, node->end] contiguously in order.
+    pt_range = NULL;
+    cursor = node->start;
+    for (r = 0; r < pt_range_vec->range_count; r++) {
+        pt_range = &pt_range_vec->ranges[r];
+        if (chunk_start < cursor + uvm_page_table_range_size(pt_range))
+            break;
+        cursor += uvm_page_table_range_size(pt_range);
+        pt_range = NULL;
+    }
+
+    if (!pt_range) {
+        UVM_ASSERT(pt_range);
+        status = NV_ERR_INVALID_ADDRESS;
+        goto free_ptes;
+    }
+
+    entry_index = (chunk_start - cursor) / page_size;
+    alloc_offset = ext_map->dynbar1->map_offset + (chunk_start - node->start);
+
+    mapping_info.cachingType = ext_map->dynbar1->map_params.caching_type;
+    mapping_info.mappingType = ext_map->dynbar1->map_params.mapping_type;
+    mapping_info.formatType = ext_map->dynbar1->map_params.format_type;
+    mapping_info.elementBits = ext_map->dynbar1->map_params.element_bits;
+    mapping_info.compressionType = ext_map->dynbar1->map_params.compression_type;
+    mapping_info.pteBuffer = pte_bits;
+    mapping_info.pteBufferSize = num_ptes * pte_size;
+    mapping_info.mappingPageSize = page_size;
+    mapping_info.bDynBar1DemandFetch = NV_TRUE;
+
+    status = uvm_rm_locked_call(nvUvmInterfaceGetExternalAllocPtes(gpu_va_space->duped_gpu_va_space,
+                                                                   ext_map->mem_handle->rm_handle,
+                                                                   alloc_offset,
+                                                                   chunk_size,
+                                                                   &mapping_info));
+    if (status != NV_OK) {
+        ext_map->dynbar1->demand_failed = true;
+        UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE fetch [0x%llx, 0x%llx) on %s refused (%s); mapping [0x%llx, 0x%llx] demand closed (RM logged the reason)\n",
+                      chunk_start, chunk_end, uvm_gpu_name(gpu),
+                      nvstatusToString(status), node->start, node->end);
+        uvm_kvfree(pte_bits);
+        return status;
+    }
+
+    if ((mapping_info.numWrittenPtes != num_ptes) || (mapping_info.numRemainingPtes != 0)) {
+        // RM did not serve the whole block (mode flip or spurious response).
+        // Close demand; marker PTEs stay in place.
+        ext_map->dynbar1->demand_failed = true;
+        UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE fetch [0x%llx, 0x%llx) on %s served %llu/%llu PTEs (remaining=%llu); mapping [0x%llx, 0x%llx] demand closed\n",
+                      chunk_start, chunk_end, uvm_gpu_name(gpu),
+                      mapping_info.numWrittenPtes, num_ptes, mapping_info.numRemainingPtes,
+                      node->start, node->end);
+        uvm_kvfree(pte_bits);
+        return NV_ERR_INVALID_ADDRESS;
+    }
+
+    {
+        size_t p, q;
+        bool bogus = false;
+
+        for (p = 0; p < num_ptes && !bogus; p++) {
+            NvU64 *pte = pte_bits + p * (pte_size / sizeof(NvU64));
+            bool non_zero = false;
+
+            for (q = 0; q < pte_size / sizeof(NvU64); q++) {
+                if (pte[q] != 0) {
+                    non_zero = true;
+                    break;
+                }
+            }
+
+            if (!non_zero)
+                bogus = true;     // a marker in the middle of a "served" window
+        }
+
+        if (bogus) {
+            ext_map->dynbar1->demand_failed = true;
+            UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE fetch [0x%llx, 0x%llx) on %s returned marker bits; mapping [0x%llx, 0x%llx] demand closed\n",
+                          chunk_start, chunk_end, uvm_gpu_name(gpu),
+                          node->start, node->end);
+            uvm_kvfree(pte_bits);
+            return NV_ERR_INVALID_ADDRESS;
+        }
+    }
+
+    if (mapping_info.bNeedL2InvalidateAtUnmap)
+        ext_map->need_l2_invalidate_at_unmap = true;
+
+    inv_node.start = chunk_start;
+    inv_node.end = chunk_end - 1;
+
+    // Write the served PTEs across the page table range(s) backing the
+    // block. The final push also TLB-invalidates the whole block (an
+    // upgrade, so no membar is needed between write and invalidate).
+    {
+        size_t done = 0;
+
+        while (done < num_ptes) {
+            NvU64 left_in_range = (NvU64)pt_range->entry_count - entry_index;
+            NvU64 needed = num_ptes - done;
+            NvU32 n = (NvU32)min_t(NvU64, left_in_range, needed);
+            bool last;
+
+            if (n == 0) {
+                // Current range exhausted: step to the next one (the vec's
+                // ranges tile the mapping contiguously).
+                if (++r >= pt_range_vec->range_count) {
+                    status = NV_ERR_INVALID_STATE;
+                    break;
+                }
+                pt_range = &pt_range_vec->ranges[r];
+                entry_index = 0;
+                continue;
+            }
+
+            last = (done + n == num_ptes);
+
+            status = copy_ptes(page_tree,
+                               page_size,
+                               uvm_page_table_range_entry_address(page_tree, pt_range, entry_index),
+                               pte_bits + done * (pte_size / sizeof(NvU64)),
+                               n,
+                               last,
+                               &inv_node,
+                               &ext_map->tracker);
+            if (status != NV_OK)
+                break;
+
+            done += n;
+            entry_index += n;
+
+            if (entry_index >= (NvU64)pt_range->entry_count) {
+                if (++r < pt_range_vec->range_count)
+                    pt_range = &pt_range_vec->ranges[r];
+                entry_index = 0;
+            }
+        }
+    }
+
+free_ptes:
+    uvm_kvfree(pte_bits);
+
+    if (status != NV_OK) {
+        if (ext_map->dynbar1 && !ext_map->dynbar1->demand_failed && status != NV_ERR_NO_MEMORY)
+            ext_map->dynbar1->demand_failed = true;
+        if (status != NV_ERR_NO_MEMORY) {
+            UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE write for [0x%llx, 0x%llx) on %s failed (%s); demand closed\n",
+                          chunk_start, chunk_end, uvm_gpu_name(gpu),
+                          nvstatusToString(status));
+        }
+        return status;
+    }
+
+    // Order the batch's fault replay behind the PTE write and TLB
+    // invalidate. If there is no room in the batch tracker, just wait.
+    status = uvm_tracker_add_tracker_safe(out_tracker, &ext_map->tracker);
+    if (status != NV_OK) {
+        status = uvm_tracker_wait(&ext_map->tracker);
+        if (status != NV_OK)
+            return status;
+    }
+    status = NV_OK;
+
+    *chunk_start_out = chunk_start;
+    *chunk_end_out = chunk_end;
+
+    // Per-block service log: KERN_DEBUG so a demand-served console stays
+    // quiet (one line per 2 MB faulted is thousands per model load);
+    // M2 acceptance on boot-38/39 already proved the path line-by-line.
+    UVM_DBG_PRINT("dynamic BAR1 P2P: demand-served block [0x%llx, 0x%llx) of mapping [0x%llx, 0x%llx] on %s\n",
+                   chunk_start, chunk_end, node->start, node->end, uvm_gpu_name(gpu));
+    return NV_OK;
 }

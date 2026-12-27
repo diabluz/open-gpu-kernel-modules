@@ -253,6 +253,13 @@ typedef struct
     // however this introduces overhead during performance sensitive sections.
     bool need_l2_invalidate_at_unmap;
 
+    // dynamic BAR1 P2P tier-2 (RMDynBar1DemandWindow): non-NULL when RM
+    // installed this peer mapping with marker (invalid) PTEs because the
+    // allocation exceeds the BAR1 window policy cap. GR faults on the mapping
+    // are serviced by fetching window PTEs from RM on demand. The state is
+    // defined and owned by uvm_map_external.c.
+    struct uvm_ext_map_dynbar1_struct *dynbar1;
+
     // Ensure uvm_ext_gpu_map_split() is updated when new fields are added.
 } uvm_ext_gpu_map_t;
 

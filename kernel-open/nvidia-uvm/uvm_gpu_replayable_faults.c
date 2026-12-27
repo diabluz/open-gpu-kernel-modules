@@ -38,6 +38,7 @@
 #include "uvm_perf_thrashing.h"
 #include "uvm_gpu_non_replayable_faults.h"
 #include "uvm_ats_faults.h"
+#include "uvm_map_external.h"
 #include "uvm_test.h"
 
 // The documentation at the beginning of uvm_gpu_non_replayable_faults.c
@@ -2060,6 +2061,42 @@ static NV_STATUS service_fault_batch_dispatch(uvm_va_space_t *va_space,
         status = uvm_hmm_va_block_find_create(va_space, fault_address, &va_block_context->hmm.vma, &va_block);
     else
         status = NV_ERR_INVALID_ADDRESS;
+
+    if (status == NV_ERR_INVALID_ADDRESS) {
+        // dynamic BAR1 P2P tier-2 (RMDynBar1DemandWindow): peer mappings that
+        // RM installed with marker PTEs are windowed on demand; servicing
+        // here installs the real PTE for the faulted mapping page so the
+        // batch replay re-executes the access. Addresses outside such
+        // mappings (and mappings whose demand was refused, which keep their
+        // marker PTEs and never re-ask RM) fall through to the existing
+        // containment paths below, unchanged.
+        NvU64 demand_chunk_start = 0;
+        NvU64 demand_chunk_end = 0;
+        NV_STATUS demand_status;
+
+        demand_status = uvm_ext_map_demand_service_fault(va_space,
+                                                         gpu,
+                                                         fault_address,
+                                                         &batch_context->tracker,
+                                                         &demand_chunk_start,
+                                                         &demand_chunk_end);
+        if (demand_status == NV_OK) {
+            while (*block_faults < batch_context->num_coalesced_faults - fault_index) {
+                uvm_fault_buffer_entry_t *entry =
+                    batch_context->ordered_fault_cache[fault_index + (*block_faults)];
+
+                if ((entry->va_space != va_space) || (entry->gpu != gpu))
+                    break;
+                if ((entry->fault_address < demand_chunk_start) ||
+                    (entry->fault_address >= demand_chunk_end))
+                    break;
+                ++(*block_faults);
+            }
+
+            UVM_ASSERT(*block_faults > 0);
+            return NV_OK;
+        }
+    }
 
     if (status == NV_OK) {
         if (uvm_va_block_is_hmm(va_block) &&

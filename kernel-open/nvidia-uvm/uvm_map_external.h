@@ -45,6 +45,26 @@ static uvm_gpu_range_tree_t *uvm_ext_gpu_range_tree(uvm_va_range_external_t *ext
     return &external_range->gpu_ranges[uvm_id_gpu_index(gpu->id)];
 }
 
+// Dynamic BAR1 P2P tier-2 (RMDynBar1DemandWindow) demand-window fault
+// service. If fault_addr lies in a peer external mapping that RM installed
+// with marker (invalid) PTEs, fetch PTEs for the mapping page containing the
+// fault through RM's demand path (RM materializes or reuses the per-mapping
+// BAR1 window), write them to the page tables and TLB-invalidate the page.
+// The work is added to out_tracker so that the batch's fault replay is
+// ordered behind it. On success *chunk_start/*chunk_end delimit the serviced
+// mapping page (VA space) so the caller can retire the faults it covers.
+// Returns NV_ERR_INVALID_ADDRESS when the address is not a demand-eligible
+// mapping (including mappings whose demand was refused, which keep their
+// marker PTEs and fall into the standard contained-fatal path); the caller
+// then continues its normal handling unchanged.
+// The caller must hold the VA space lock for read.
+NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
+                                           uvm_gpu_t *gpu,
+                                           NvU64 fault_addr,
+                                           uvm_tracker_t *out_tracker,
+                                           NvU64 *chunk_start,
+                                           NvU64 *chunk_end);
+
 // Returns the first external map (if any) in the gpu's range tree.
 // The caller must hold the range tree lock.
 static uvm_ext_gpu_map_t *uvm_ext_gpu_map_iter_first(uvm_va_range_external_t *external_range,

@@ -3839,7 +3839,15 @@ typedef struct gpuDynBar1P2PMapping
     NvU64               mapLength;      // mapped bytes, including page prefix
     NvU64               pageOffset;     // logical byte zero within vaRange
     NvU32               iovaspaceId;
-    RmPhysAddr          windowDmaBase;  // source IOVA of logical byte zero
+    RmPhysAddr          windowDmaBase;  // source IOVA of window byte zero
+    // Demand-window state (RMDynBar1DemandWindow; tier 2):
+    // bDemand: the allocation exceeds the window policy cap but is served by
+    // a sliding window instead of law-v4 markers.  winStart/winLen describe
+    // the allocation range the single live window currently covers;
+    // winLen == 0 means no window yet (marker PTEs installed at map time).
+    NvU64               winStart;
+    NvU64               winLen;
+    NvBool              bDemand;
     NV_STATUS           teardownStatus;
     NvBool              bBar1Mapped;
     NvBool              bMemAreaValid;
@@ -4134,26 +4142,36 @@ _nvGpuOpsDynBar1RetainFailed(subDeviceDesc *rmSubDevice,
 }
 
 //
-// Map pAllocMemDesc into pRemoteGpu's BAR1 and map that BAR1 window into
-// pMappingGpu's IOVA space.  The caller holds the list mutex and all GPU locks.
+// Establish the BAR1 window for an existing record pMap: map allocation range
+// [winStart, winStart + winLen) into the remote GPU's BAR1 and map that window
+// into the accessing GPU's IOVA space.  pMap must be initialized, windowless
+// (winLen == 0), and, for demand records, already linked (bLinked tells the
+// failure path whether it may retain-by-linking).  The caller holds
+// rmSubDevice->pDynBar1Mutex and all GPU locks.  On success pMap carries the
+// window resources, budget reservation and accounting; on failure it is left
+// windowless or flagged bTeardownFailed (resources stay tracked, never
+// silently dropped).
 //
 static NV_STATUS
-_nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
-                       OBJGPU *pMappingGpu,
-                       OBJGPU *pRemoteGpu,
-                       MEMORY_DESCRIPTOR *pAllocMemDesc,
-                       NvHandle hDupMemory,
-                       RmPhysAddr *pWindowDmaBase)
+_nvGpuOpsDynBar1MapWindow(subDeviceDesc *rmSubDevice,
+                          gpuDynBar1P2PMapping *pMap,
+                          OBJGPU *pMappingGpu,
+                          NvU64 winStart,
+                          NvU64 winLen,
+                          NvBool bLinked)
 {
     extern unsigned long long nv_dynbar1_calib;
     extern unsigned long long nv_dynbar1_delta;
     NV_STATUS status = NV_OK;
     NV_STATUS cleanupStatus;
+    OBJGPU *pRemoteGpu = pMap->pRemoteGpu;
+    MEMORY_DESCRIPTOR *pAllocMemDesc = pMap->pAllocMemDesc;
     KernelBus *pRemoteKernelBus;
     MEMORY_DESCRIPTOR *pWin = NULL;
     DynBar1P2PWindowMapContext mapCtx;
     MemoryRange logicalRange;
-    NvU64 mapSize;
+    NvU64 mapSize = winLen;
+    NvU64 allocSize = memdescGetSize(pAllocMemDesc);
     NvU64 mappedTotal;
     NvU64 windowPhys = 0;
     NvU64 windowEnd = 0;
@@ -4164,12 +4182,10 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
     NvU64 dmaEnd = 0;
     NvU64 logicalDmaEnd = 0;
     NvU64 logicalStart = 0;
-    gpuDynBar1P2PMapping *pMap = NULL;
     NvU32 remoteInst;
 
     if ((rmSubDevice == NULL) || (pMappingGpu == NULL) ||
-        (pRemoteGpu == NULL) || (pAllocMemDesc == NULL) ||
-        (pWindowDmaBase == NULL))
+        (pRemoteGpu == NULL) || (pAllocMemDesc == NULL))
         return NV_ERR_INVALID_ARGUMENT;
 
     status = _nvGpuOpsDynBar1RequireCreateLocks();
@@ -4192,9 +4208,15 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
     if ((nv_dynbar1_calib != 0) || (nv_dynbar1_delta != 0))
         return NV_ERR_NOT_SUPPORTED;
 
-    mapSize = memdescGetSize(pAllocMemDesc);
+    // 2 MB alignment keeps a demand window congruent with the accessor's
+    // 2 MB mapping pages; sliding never splits a mapping page.
+    if (((winStart | winLen) & (RM_PAGE_SIZE_2M - 1)) != 0)
+        return NV_ERR_INVALID_ARGUMENT;
+
     bar1Size = kbusGetPciBarSize(GPU_GET_KERNEL_BUS(pRemoteGpu), 1);
-    if ((mapSize == 0) || (mapSize > pAllocMemDesc->ActualSize) ||
+    if ((mapSize == 0) || (winStart > allocSize) ||
+        (mapSize > allocSize - winStart) ||
+        (allocSize > pAllocMemDesc->ActualSize) ||
         (mapSize > bar1Size))
         return NV_ERR_INVALID_ARGUMENT;
 
@@ -4214,18 +4236,9 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
     if (status != NV_OK)
         return status;
 
-    pMap = portMemAllocNonPaged(sizeof(*pMap));
-    if (pMap == NULL)
-        return NV_ERR_NO_MEMORY;
-    portMemSet(pMap, 0, sizeof(*pMap));
-
-    pMap->hDupMemory = hDupMemory;
-    pMap->mappingGpuInstance = gpuGetInstance(pMappingGpu);
-    pMap->pRemoteGpu = pRemoteGpu;
-    pMap->pAllocMemDesc = pAllocMemDesc;
-    pMap->size = mapSize;
-    pMap->iovaspaceId = pMappingGpu->busInfo.iovaspaceId;
-    pMap->mapRange = mrangeMake(0, mapSize);
+    pMap->winStart = winStart;
+    pMap->winLen = mapSize;
+    pMap->mapRange = mrangeMake(winStart, mapSize);
     pMap->memArea.pRanges = &pMap->mapRange;
     pMap->memArea.numRanges = 1;
 
@@ -4234,7 +4247,7 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
     g_dynBar1P2PWindowMapContext[remoteInst] = &mapCtx;
     pRemoteKernelBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
     status = kbusMapFbAperture_HAL(pRemoteGpu, pRemoteKernelBus,
-                                   pAllocMemDesc, mrangeMake(0, mapSize),
+                                   pAllocMemDesc, mrangeMake(winStart, mapSize),
                                    &pMap->memArea,
                                    BUS_MAP_FB_FLAGS_MAP_UNICAST |
                                    BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA |
@@ -4348,15 +4361,13 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
         goto fail;
     }
 
-    pMap->pNext = rmSubDevice->pDynBar1List;
-    rmSubDevice->pDynBar1List = pMap;
-    *pWindowDmaBase = pMap->windowDmaBase;
-
     NV_PRINTF(LEVEL_INFO,
-              "METHOD3: dynamic BAR1 P2P map GPU%u->GPU%u hMem 0x%x "
-              "size=0x%llx va=0x%llx vaSize=0x%llx pageOffset=0x%llx "
-              "dmaBase=0x%llx\n",
-              pMap->mappingGpuInstance, remoteInst, hDupMemory, mapSize,
+              "METHOD3: dynamic BAR1 P2P %s GPU%u->GPU%u hMem 0x%x "
+              "win=0x%llx+0x%llx alloc=0x%llx va=0x%llx vaSize=0x%llx "
+              "pageOffset=0x%llx dmaBase=0x%llx\n",
+              pMap->bDemand ? "demand window" : "map",
+              pMap->mappingGpuInstance, remoteInst, pMap->hDupMemory,
+              winStart, mapSize, allocSize,
               mapCtx.vaLo, mapCtx.vaSize, mapCtx.pageOffset,
               pMap->windowDmaBase);
     return NV_OK;
@@ -4365,22 +4376,305 @@ fail:
     if (status == NV_OK)
         status = NV_ERR_INVALID_STATE;
 
-    // An unknown allocator result cannot be safely unmapped.  Keep the handle
-    // and its resources tracked instead of risking an untracked live window.
+    // An unknown allocator result cannot be safely unmapped.  Keep the
+    // record tracked (linked if it was not yet) instead of risking an
+    // untracked live window.
     if (pMap->bBar1Mapped && !pMap->bMemAreaValid)
     {
-        _nvGpuOpsDynBar1RetainFailed(rmSubDevice, pMap, status);
+        pMap->bTeardownFailed = NV_TRUE;
+        pMap->teardownStatus = status;
+        if (!bLinked)
+            _nvGpuOpsDynBar1RetainFailed(rmSubDevice, pMap, status);
         return status;
     }
 
     cleanupStatus = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pMap);
     if (cleanupStatus != NV_OK)
     {
-        _nvGpuOpsDynBar1RetainFailed(rmSubDevice, pMap, cleanupStatus);
+        pMap->bTeardownFailed = NV_TRUE;
+        pMap->teardownStatus = cleanupStatus;
+        if (!bLinked)
+            _nvGpuOpsDynBar1RetainFailed(rmSubDevice, pMap, cleanupStatus);
         return status;
     }
 
-    portMemFree(pMap);
+    // Fully released: the record is again windowless and retryable.
+    pMap->winStart = 0;
+    pMap->winLen = 0;
+    return status;
+}
+
+//
+// Record factory.  Eager mode (bDemandMarker == NV_FALSE) immediately maps
+// the full-allocation window via _nvGpuOpsDynBar1MapWindow and links.
+// Demand mode (bDemandMarker == NV_TRUE) links a windowless record: marker
+// PTEs cover the extent and the real window materializes at the first
+// fault-driven fetch (_nvGpuOpsDynBar1DemandGet).
+//
+static NV_STATUS
+_nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
+                       OBJGPU *pMappingGpu,
+                       OBJGPU *pRemoteGpu,
+                       MEMORY_DESCRIPTOR *pAllocMemDesc,
+                       NvHandle hDupMemory,
+                       NvBool bDemandMarker,
+                       RmPhysAddr *pWindowDmaBase)
+{
+    NV_STATUS status;
+    gpuDynBar1P2PMapping *pMap;
+    NvU64 allocSize = memdescGetSize(pAllocMemDesc);
+
+    if ((rmSubDevice == NULL) || (pMappingGpu == NULL) ||
+        (pRemoteGpu == NULL) || (pAllocMemDesc == NULL) ||
+        (pWindowDmaBase == NULL))
+        return NV_ERR_INVALID_ARGUMENT;
+
+    if ((allocSize == 0) || (allocSize > pAllocMemDesc->ActualSize))
+        return NV_ERR_INVALID_ARGUMENT;
+
+    pMap = portMemAllocNonPaged(sizeof(*pMap));
+    if (pMap == NULL)
+        return NV_ERR_NO_MEMORY;
+    portMemSet(pMap, 0, sizeof(*pMap));
+
+    pMap->hDupMemory = hDupMemory;
+    pMap->mappingGpuInstance = gpuGetInstance(pMappingGpu);
+    pMap->pRemoteGpu = pRemoteGpu;
+    pMap->pAllocMemDesc = pAllocMemDesc;
+    pMap->size = allocSize;
+    pMap->iovaspaceId = pMappingGpu->busInfo.iovaspaceId;
+    pMap->mapRange = mrangeMake(0, 0);
+    pMap->memArea.pRanges = &pMap->mapRange;
+    pMap->memArea.numRanges = 1;
+
+    if (bDemandMarker)
+    {
+        extern NvBool nv_dynbar1_log_ratelimit(void);
+
+        // No memdesc reference here: like the eager record, the allocation
+        // reference is taken by _nvGpuOpsDynBar1MapWindow when a window
+        // exists.  While windowless the record only pointer-compares the
+        // descriptor, whose lifetime (UVM dup .. MemoryFree) brackets the
+        // record's own (this function .. _nvGpuOpsDynBar1Destroy).
+        pMap->bDemand = NV_TRUE;
+
+        pMap->pNext = rmSubDevice->pDynBar1List;
+        rmSubDevice->pDynBar1List = pMap;
+        *pWindowDmaBase = 0;
+
+        if (nv_dynbar1_log_ratelimit())
+        {
+            NV_PRINTF(LEVEL_INFO,
+                      "DEMANDWIN: GPU%u->GPU%u hMem 0x%x alloc 0x%llx "
+                      "demand record created (marker PTEs installed)\n",
+                      pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                      hDupMemory, allocSize);
+        }
+        return NV_OK;
+    }
+
+    status = _nvGpuOpsDynBar1MapWindow(rmSubDevice, pMap, pMappingGpu,
+                                       0, allocSize, NV_FALSE);
+    if (status != NV_OK)
+    {
+        // A retained (teardown-failed, now linked) record must not be freed.
+        if (!pMap->bTeardownFailed)
+            portMemFree(pMap);
+        return status;
+    }
+
+    pMap->pNext = rmSubDevice->pDynBar1List;
+    rmSubDevice->pDynBar1List = pMap;
+    *pWindowDmaBase = pMap->windowDmaBase;
+    return NV_OK;
+}
+
+//
+// Tier-2 demand service for nvGpuOpsGetExternalAllocPtesOrPhysAddrs().  The
+// caller holds the RMAPI and GPU locks (same context as the functions above);
+// rmSubDevice->pDynBar1Mutex is taken here.
+//
+// Map-time fetches (bDemandFetch == NV_FALSE, the map-time sequence UVM
+// performs when installing the external mapping) ensure the demand record
+// exists and receive NV_OK with winLen == 0: the gate then installs marker
+// (zero) PTE bits for the requested range, exactly like the law-v4 demotion.
+//
+// Demand fetches (bDemandFetch == NV_TRUE, from UVM's fault service) get the
+// record's live window if it covers [offset, offset + size), otherwise
+// materialize a window starting at offset — extended to the policy cap
+// maxWinLen so later touches inside the window are served without remapping
+// — or fail closed with NV_ERR_MORE_PROCESSING_REQUIRED if a non-covering
+// window is live (eviction and sliding are a later milestone).  winLen > 0
+// returns the window IOVA of winOff so the gate can encode window-relative
+// PTEs.
+//
+static NV_STATUS
+_nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
+                          OBJGPU *pMappingGpu,
+                          OBJGPU *pRemoteGpu,
+                          MEMORY_DESCRIPTOR *pAllocMemDesc,
+                          NvHandle hDupMemory,
+                          NvBool bDemandFetch,
+                          NvU64 offset,
+                          NvU64 size,
+                          NvU64 maxWinLen,
+                          RmPhysAddr *pWindowDmaBase,
+                          NvU64 *pWinOff,
+                          NvU64 *pWinLen)
+{
+    extern NvBool nv_dynbar1_log_ratelimit(void);
+    NV_STATUS status;
+    gpuDynBar1P2PMapping *pMap;
+    NvU64 allocSize = memdescGetSize(pAllocMemDesc);
+    NvU64 winLen;
+    NvU64 winEnd;
+
+    if ((rmSubDevice == NULL) || (rmSubDevice->pDynBar1Mutex == NULL) ||
+        (pWindowDmaBase == NULL) || (pWinOff == NULL) || (pWinLen == NULL) ||
+        (pMappingGpu == NULL) || (pRemoteGpu == NULL) ||
+        (pAllocMemDesc == NULL))
+        return NV_ERR_INVALID_STATE;
+
+    *pWindowDmaBase = 0;
+    *pWinOff = 0;
+    *pWinLen = 0;
+
+    // Map-time fetches are UVM's PTE-buffer chunks and carry no windowing
+    // alignment promise; only the fault-driven fetch must be 2 MB aligned
+    // (it becomes the window start).
+    if (bDemandFetch &&
+        (((offset | size) & (RM_PAGE_SIZE_2M - 1)) != 0))
+        return NV_ERR_INVALID_ARGUMENT;
+
+    portSyncMutexAcquire(rmSubDevice->pDynBar1Mutex);
+    if (rmSubDevice->bDynBar1Draining)
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto out;
+    }
+
+    pMap = _nvGpuOpsDynBar1Find(rmSubDevice, hDupMemory);
+    if (pMap == NULL)
+    {
+        if (bDemandFetch)
+        {
+            // A demand fetch must never precede the map-time record.
+            status = NV_ERR_OBJECT_NOT_FOUND;
+            goto out;
+        }
+
+        status = _nvGpuOpsDynBar1Create(rmSubDevice, pMappingGpu, pRemoteGpu,
+                                        pAllocMemDesc, hDupMemory, NV_TRUE,
+                                        pWindowDmaBase);
+        goto out;
+    }
+
+    if ((pMap->mappingGpuInstance != gpuGetInstance(pMappingGpu)) ||
+        (pMap->pRemoteGpu != pRemoteGpu) ||
+        (pMap->pAllocMemDesc != pAllocMemDesc) ||
+        (pMap->size != allocSize))
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto out;
+    }
+
+    if (pMap->bDraining)
+    {
+        status = NV_ERR_INVALID_LOCK_STATE;
+        goto out;
+    }
+    if (pMap->bTeardownFailed)
+    {
+        status = pMap->teardownStatus;
+        goto out;
+    }
+    if (!pMap->bDemand)
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto out;
+    }
+
+    if (!bDemandFetch)
+    {
+        // Another map-time chunk of a demand-eligible allocation: markers.
+        status = NV_OK;
+        goto out;
+    }
+
+    // Live window covering the request?  (Reuse, no remap, no TLB churn.)
+    if ((pMap->winLen != 0) &&
+        (offset >= pMap->winStart) &&
+        ((offset - pMap->winStart) <= pMap->winLen) &&
+        (size <= (pMap->winLen - (offset - pMap->winStart))))
+    {
+        *pWindowDmaBase = pMap->windowDmaBase;
+        *pWinOff = pMap->winStart;
+        *pWinLen = pMap->winLen;
+        status = NV_OK;
+        goto out;
+    }
+
+    if (pMap->winLen != 0)
+    {
+        // Window live but not covering: sliding is M4; fail closed here.
+        if (nv_dynbar1_log_ratelimit())
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "DEMANDWIN: GPU%u->GPU%u hMem 0x%x request 0x%llx+0x%llx "
+                      "outside live window 0x%llx+0x%llx (refused; eviction "
+                      "is a later phase)\n",
+                      pMap->mappingGpuInstance,
+                      gpuGetInstance(pRemoteGpu), hDupMemory,
+                      offset, size, pMap->winStart, pMap->winLen);
+        }
+        status = NV_ERR_MORE_PROCESSING_REQUIRED;
+        goto out;
+    }
+
+    // First demand fetch for this (allocation, accessor): establish a window
+    // at the requested range, extended to the policy cap when the allocation
+    // continues (never past its end), so subsequent touches inside the
+    // window are served by re-fetching PTEs, not by remapping.  size == 0
+    // means "to the end" (mirrors the gate's normalization).
+    if (offset >= allocSize)
+    {
+        status = NV_ERR_INVALID_BASE;
+        goto out;
+    }
+    if (size == 0)
+        size = allocSize - offset;
+    if (size > allocSize - offset)
+        size = allocSize - offset;
+
+    winLen = size;
+    if (maxWinLen > winLen)
+    {
+        if (portSafeAddU64(offset, maxWinLen, &winEnd) && (winEnd <= allocSize))
+            winLen = maxWinLen;
+        else
+            winLen = allocSize - offset;
+    }
+    winLen = (winLen + (RM_PAGE_SIZE_2M - 1)) & ~(NvU64)(RM_PAGE_SIZE_2M - 1);
+    if (winLen > (allocSize - offset))
+        winLen = allocSize - offset;
+
+    status = _nvGpuOpsDynBar1MapWindow(rmSubDevice, pMap, pMappingGpu,
+                                       offset, winLen, NV_TRUE);
+    if (status == NV_OK)
+    {
+        *pWindowDmaBase = pMap->windowDmaBase;
+        *pWinOff = pMap->winStart;
+        *pWinLen = pMap->winLen;
+
+        NV_PRINTF(LEVEL_INFO,
+                  "DEMANDWIN: GPU%u->GPU%u hMem 0x%x window established "
+                  "0x%llx+0x%llx\n",
+                  pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                  hDupMemory, pMap->winStart, pMap->winLen);
+    }
+
+out:
+    portSyncMutexRelease(rmSubDevice->pDynBar1Mutex);
     return status;
 }
 
@@ -4416,6 +4710,11 @@ _nvGpuOpsDynBar1GetOrCreate(subDeviceDesc *rmSubDevice,
             status = NV_ERR_INVALID_LOCK_STATE;
         else if (pMap->bTeardownFailed)
             status = pMap->teardownStatus;
+        else if (pMap->bDemand)
+            // Tier-2 records are served exclusively by
+            // _nvGpuOpsDynBar1DemandGet; an eager-style request for one is
+            // a mode flip mid-life (knob changed under a live client).
+            status = NV_ERR_INVALID_STATE;
         else if ((pMap->mappingGpuInstance != gpuGetInstance(pMappingGpu)) ||
                  (pMap->pRemoteGpu != pRemoteGpu) ||
                  (pMap->pAllocMemDesc != pAllocMemDesc) ||
@@ -4430,7 +4729,8 @@ _nvGpuOpsDynBar1GetOrCreate(subDeviceDesc *rmSubDevice,
     else
     {
         status = _nvGpuOpsDynBar1Create(rmSubDevice, pMappingGpu, pRemoteGpu,
-                                        pAllocMemDesc, hDupMemory, pWindowDmaBase);
+                                        pAllocMemDesc, hDupMemory, NV_FALSE,
+                                        pWindowDmaBase);
     }
 
 out:
@@ -4887,7 +5187,8 @@ _nvGpuOpsEncodeDynBar1P2PAddrs
     NvU64  offset,
     NvU64  size,
     NvU64  pageSize,
-    NvU64  count
+    NvU64  count,
+    NvU64  logicalBase
 )
 {
     NvU64 i;
@@ -4895,6 +5196,17 @@ _nvGpuOpsEncodeDynBar1P2PAddrs
 
     if ((pAddresses == NULL) || (pageSize == 0) || (size == 0))
         return NV_ERR_INVALID_ARGUMENT;
+
+    //
+    // Demand windows cover allocation range [logicalBase, logicalBase +
+    // dmaSize) and dmaBaseAddress is the IOVA of logicalBase (eager windows
+    // use logicalBase == 0, preserving the original absolute semantics).
+    // Addresses handed to the BAR1-P2P encoder must be window-relative.
+    //
+    if (offset < logicalBase)
+        return NV_ERR_INVALID_LIMIT;
+    offset -= logicalBase;
+
     if ((offset >= dmaSize) || (size > dmaSize - offset) ||
         (count > size / pageSize))
         return NV_ERR_INVALID_LIMIT;
@@ -4935,7 +5247,9 @@ nvGpuOpsBuildExternalAllocPtes
     gpuExternalMappingInfo *pGpuExternalMappingInfo,
     RmPhysAddr     dynBar1DmaBase,
     NvBool         bDynBar1Mapped,
-    NvBool         bDynBar1Unwindowed
+    NvBool         bDynBar1Unwindowed,
+    NvU64          dynBar1WinOff,
+    NvU64          dynBar1WinLen
 )
 {
     NV_STATUS               status              = NV_OK;
@@ -5246,8 +5560,8 @@ nvGpuOpsBuildExternalAllocPtes
         NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
                             _nvGpuOpsEncodeDynBar1P2PAddrs(
                                 physicalAddresses, dynBar1DmaBase,
-                                memdescGetSize(pMemDesc), offset, mappingSize,
-                                mappingPageSize, pteCount),
+                                dynBar1WinLen, offset, mappingSize,
+                                mappingPageSize, pteCount, dynBar1WinOff),
                             done);
     }
     else if (bDynBar1Unwindowed)
@@ -5445,7 +5759,9 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     NvU32       peerId,
     UvmGpuExternalPhysAddrInfo *pGpuExternalPhysAddrInfo,
     RmPhysAddr  dynBar1DmaBase,
-    NvBool      bDynBar1Mapped
+    NvBool      bDynBar1Mapped,
+    NvU64       dynBar1WinOff,
+    NvU64       dynBar1WinLen
 )
 {
     NV_STATUS               status              = NV_OK;
@@ -5622,8 +5938,9 @@ nvGpuOpsBuildExternalAllocPhysAddrs
         NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
                             _nvGpuOpsEncodeDynBar1P2PAddrs(
                                 physicalAddresses, dynBar1DmaBase,
-                                memdescGetSize(pMemDesc), offset, mappingSize,
-                                mappingPageSize, physAddrCount),
+                                dynBar1WinLen, offset, mappingSize,
+                                mappingPageSize, physAddrCount,
+                                dynBar1WinOff),
                             done);
     }
     else if (isBar1P2PSupported)
@@ -5696,6 +6013,9 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
     NvBool bDynBar1Unwindowed = NV_FALSE;
     NvU64  dynBar1PolicyCap = 0;
     NvU32  dynBar1WindowMaxMB = 0;
+    NvU32  dynBar1DemandWindow = 0;
+    NvU64  dynBar1WinOff = 0;
+    NvU64  dynBar1WinLen = 0;
     NvU32 peerId = 0;
     NvBool isSliSupported = NV_FALSE;
     NvBool isPeerSupported = NV_FALSE;
@@ -5974,6 +6294,7 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         if (dynamicAllocSize > dynBar1PolicyCap)
         {
             extern NvBool nv_dynbar1_log_ratelimit(void);
+            NvBool bDemandFetch = NV_FALSE;
 
             // The phys-addrs consumer receives raw addresses, not PTEs; the
             // invalid-PTE treatment is not available there - refuse cleanly.
@@ -5983,18 +6304,56 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                 goto freeGpaMemdesc;
             }
 
-            if (nv_dynbar1_log_ratelimit())
-            {
-                NV_PRINTF(LEVEL_ERROR,
-                          "METHOD3: GPU%u alloc 0x%llx exceeds window policy cap 0x%llx (BAR1 0x%llx): mirror mapped without a window (peer access will fault, alloc valid) v4\n",
-                          gpuGetInstance(pAdjustedMemDesc->pGpu),
-                          dynamicAllocSize,
-                          dynBar1PolicyCap,
-                          kbusGetPciBarSize(
-                              GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1));
-            }
+            // Tier 2 (RMDynBar1DemandWindow=1): over-cap allocations get
+            // marker PTEs at map time and a demand window materialized for
+            // the ranges that are actually touched.  Tier 3 (default 0) is
+            // the law-v4 blanket demotion below, unchanged.
+            (void) osReadRegistryDword(pAdjustedMemDesc->pGpu,
+                                       NV_REG_STR_RM_DYN_BAR1_DEMAND_WINDOW,
+                                       &dynBar1DemandWindow);
 
-            bDynBar1Unwindowed = NV_TRUE;
+            if ((dynBar1DemandWindow != 0) &&
+                (pGpuExternalMappingInfo != NULL))
+            {
+                bDemandFetch = pGpuExternalMappingInfo->bDynBar1DemandFetch;
+
+                status = _nvGpuOpsDynBar1DemandGet(
+                             vaSpace->device->rmSubDevice, pMappingGpu,
+                             pAdjustedMemDesc->pGpu, pAdjustedMemDesc,
+                             hMemory, bDemandFetch, offset, size,
+                             dynBar1PolicyCap,
+                             &dynBar1DmaBase, &dynBar1WinOff,
+                             &dynBar1WinLen);
+                if (status != NV_OK)
+                    goto freeGpaMemdesc;
+
+                if (dynBar1WinLen != 0)
+                {
+                    // Window-relative PTE encoding for the served range.
+                    dynBar1Mapped = NV_TRUE;
+                }
+                else
+                {
+                    // Map-time marker range (zero PTEs), same encoding path
+                    // as the law-v4 demotion; the demand record is linked.
+                    bDynBar1Unwindowed = NV_TRUE;
+                }
+            }
+            else
+            {
+                if (nv_dynbar1_log_ratelimit())
+                {
+                    NV_PRINTF(LEVEL_ERROR,
+                              "METHOD3: GPU%u alloc 0x%llx exceeds window policy cap 0x%llx (BAR1 0x%llx): mirror mapped without a window (peer access will fault, alloc valid) v4\n",
+                              gpuGetInstance(pAdjustedMemDesc->pGpu),
+                              dynamicAllocSize,
+                              dynBar1PolicyCap,
+                              kbusGetPciBarSize(
+                                  GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1));
+                }
+
+                bDynBar1Unwindowed = NV_TRUE;
+            }
         }
         else
         {
@@ -6027,7 +6386,11 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                                                 peerId,
                                                 pGpuExternalMappingInfo,
                                                 dynBar1DmaBase, dynBar1Mapped,
-                                                bDynBar1Unwindowed);
+                                                bDynBar1Unwindowed,
+                                                dynBar1WinOff,
+                                                (dynBar1WinLen != 0) ?
+                                                    dynBar1WinLen :
+                                                    memdescGetSize(pAdjustedMemDesc));
     }
 
     if (pGpuExternalPhysAddrInfo != NULL)
@@ -6035,7 +6398,8 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         status = nvGpuOpsBuildExternalAllocPhysAddrs(pVAS, vaSpace->device->session, pMappingGpu, pAdjustedMemDesc,
                                                      pMemory, offset, size, isIndirectPeerSupported, isPeerSupported,
                                                      isBar1P2PSupported, peerId, pGpuExternalPhysAddrInfo,
-                                                     dynBar1DmaBase, dynBar1Mapped);
+                                                     dynBar1DmaBase, dynBar1Mapped, 0,
+                                                     memdescGetSize(pAdjustedMemDesc));
     }
 
 freeGpaMemdesc:
@@ -12273,7 +12637,7 @@ NV_STATUS nvGpuOpsGetChannelResourcePtes(struct gpuAddressSpace *vaSpace,
 
     status = nvGpuOpsBuildExternalAllocPtes(pVAS, vaSpace->device->session, pMappingGpu, pMemDesc, NULL,
                                             offset, size, NV_FALSE, NV_FALSE,
-                                            NV_FALSE, 0, pGpuExternalMappingInfo, 0, NV_FALSE, NV_FALSE);
+                                            NV_FALSE, 0, pGpuExternalMappingInfo, 0, NV_FALSE, NV_FALSE, 0, 0);
 
     _nvGpuOpsLocksRelease(&acquiredLocks);
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);

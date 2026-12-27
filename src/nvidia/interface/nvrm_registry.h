@@ -1203,6 +1203,7 @@
 //
 #define NV_REG_STR_RM_DYN_BAR1_P2P_ENABLE                   "RMDynBar1P2PEnable"
 #define NV_REG_STR_RM_DYN_BAR1_WINDOW_MAX_MB                "RMDynBar1WindowMaxMB"
+#define NV_REG_STR_RM_DYN_BAR1_DEMAND_WINDOW                "RMDynBar1DemandWindow"
 
 //
 // Type: DWORD

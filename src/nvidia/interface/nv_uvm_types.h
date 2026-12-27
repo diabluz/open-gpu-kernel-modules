@@ -494,6 +494,13 @@ typedef struct UvmGpuExternalMappingInfo_tag
 
     // Out: UVM needs to invalidate L2 at unmap
     NvBool bNeedL2InvalidateAtUnmap;
+
+    // In: dynamic BAR1 P2P tier-2 (RMDynBar1DemandWindow). NV_TRUE when the
+    // request comes from UVM's demand-window fault service rather than the
+    // map-time PTE fetch sequence; RM then serves [offset, offset+size) with
+    // a demand window instead of marker PTEs. NV_ERR_MORE_PROCESSING_REQUIRED
+    // means RM could not establish a window (fail closed).
+    NvBool bDynBar1DemandFetch;
 } UvmGpuExternalMappingInfo;
 
 typedef struct UvmGpuExternalPhysAddrInfo_tag
