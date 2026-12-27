@@ -3823,6 +3823,14 @@ done:
 // Each duped peer allocation owns one contiguous BAR1 VA window on the remote
 // GPU and an IOMMU mapping in the accessing GPU.  Windows are never slid while
 // the duped handle is live; a later mapping request reuses the same window.
+// Livelock-prevention law (boot-45): slides must be bounded by evidence of
+// progress, not just by the absence of a fault.  A record may slide its
+// window at most this many times without a single request landing INSIDE the
+// live window (coverage reuse = forward progress).  The grid-anchored window
+// trial livelocked two resident blocks at ~95 slides/s with zero progress
+// for 600 s; the budget turns that into a bounded, contained latch instead.
+#define DYNBAR1_SLIDE_BUDGET 1024
+
 typedef struct gpuDynBar1P2PMapping
 {
     struct gpuDynBar1P2PMapping *pNext;
@@ -3848,6 +3856,13 @@ typedef struct gpuDynBar1P2PMapping
     NvU64               winStart;
     NvU64               winLen;
     NvBool              bDemand;
+    // M4 sliding: a non-covering demand fetch reports the live window as the
+    // range UVM must revoke (refusal arms this flag); the retry with
+    // bDemandEvictCommit releases that window and maps the new one.  A
+    // commit without a preceding refusal fails closed.
+    NvBool              bEvictPending;
+    // Slides taken since the last coverage-reuse (see DYNBAR1_SLIDE_BUDGET).
+    NvU32               slidesSinceService;
     NV_STATUS           teardownStatus;
     NvBool              bBar1Mapped;
     NvBool              bMemAreaValid;
@@ -4046,10 +4061,16 @@ _nvGpuOpsDynBar1CheckRemoteGpu(OBJGPU *pGpu)
 // linked, the caller also holds rmSubDevice->pDynBar1Mutex.  The source IOVA
 // mapping is removed first so a stale source PTE can never alias a reused BAR1
 // VA block.  A failed BAR1 unmap leaves the record and its budget accounted for
-// retry; the duped handle must remain alive in that case.
+// retry; the duped handle must remain alive in that case.  bWindowOnly keeps
+// the allocation reference and record identity (bAllocRef/pAllocMemDesc,
+// bLinked) while releasing everything window-scoped, including the budget
+// reservation and subDevice accounting so _nvGpuOpsDynBar1MapWindow can size
+// the next window freely: pMap is left in the windowless-but-linked state its
+// contract requires.  Used by demand window sliding.
 static NV_STATUS
 _nvGpuOpsDynBar1ReleaseResources(subDeviceDesc *rmSubDevice,
-                                 gpuDynBar1P2PMapping *pMap)
+                                 gpuDynBar1P2PMapping *pMap,
+                                 NvBool bWindowOnly)
 {
     OBJGPU *pRemoteGpu = pMap->pRemoteGpu;
     KernelBus *pRemoteKernelBus;
@@ -4107,7 +4128,7 @@ _nvGpuOpsDynBar1ReleaseResources(subDeviceDesc *rmSubDevice,
         pMap->bBar1Mapped = NV_FALSE;
     }
 
-    if (pMap->bAllocRef)
+    if (pMap->bAllocRef && !bWindowOnly)
     {
         memdescDestroy(pMap->pAllocMemDesc);
         pMap->pAllocMemDesc = NULL;
@@ -4388,7 +4409,8 @@ fail:
         return status;
     }
 
-    cleanupStatus = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pMap);
+    cleanupStatus = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pMap,
+                                                     NV_FALSE);
     if (cleanupStatus != NV_OK)
     {
         pMap->bTeardownFailed = NV_TRUE;
@@ -4500,11 +4522,12 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
 // (zero) PTE bits for the requested range, exactly like the law-v4 demotion.
 //
 // Demand fetches (bDemandFetch == NV_TRUE, from UVM's fault service) get the
-// record's live window if it covers [offset, offset + size), otherwise
-// materialize a window starting at offset — extended to the policy cap
-// maxWinLen so later touches inside the window are served without remapping
-// — or fail closed with NV_ERR_MORE_PROCESSING_REQUIRED if a non-covering
-// window is live (eviction and sliding are a later milestone).  winLen > 0
+// record's live window if it covers [offset, offset + size), otherwise SLIDE
+// the window: refuse reporting the live window as the range to revoke, then
+// on the commit retry release it and establish the fault-anchored
+// [offset, offset + cap) window in this same call.  A refusal WITHOUT evict
+// info (slide budget exhausted, teardown failure) latches on the UVM side
+// per the M2 law - no livelock is ever reachable.  winLen > 0
 // returns the window IOVA of winOff so the gate can encode window-relative
 // PTEs.
 //
@@ -4518,16 +4541,20 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
                           NvU64 offset,
                           NvU64 size,
                           NvU64 maxWinLen,
+                          NvBool bEvictCommit,
                           RmPhysAddr *pWindowDmaBase,
                           NvU64 *pWinOff,
-                          NvU64 *pWinLen)
+                          NvU64 *pWinLen,
+                          NvU64 *pEvictBase,
+                          NvU64 *pEvictLen)
 {
     extern NvBool nv_dynbar1_log_ratelimit(void);
     NV_STATUS status;
     gpuDynBar1P2PMapping *pMap;
     NvU64 allocSize = memdescGetSize(pAllocMemDesc);
-    NvU64 winLen;
     NvU64 winEnd;
+    NvU64 winLen;
+    NvU64 winStart;
 
     if ((rmSubDevice == NULL) || (rmSubDevice->pDynBar1Mutex == NULL) ||
         (pWindowDmaBase == NULL) || (pWinOff == NULL) || (pWinLen == NULL) ||
@@ -4538,6 +4565,8 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
     *pWindowDmaBase = 0;
     *pWinOff = 0;
     *pWinLen = 0;
+    *pEvictBase = 0;
+    *pEvictLen = 0;
 
     // Map-time fetches are UVM's PTE-buffer chunks and carry no windowing
     // alignment promise; only the fault-driven fetch must be 2 MB aligned
@@ -4610,32 +4639,114 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         *pWindowDmaBase = pMap->windowDmaBase;
         *pWinOff = pMap->winStart;
         *pWinLen = pMap->winLen;
+        // Coverage reuse proves the working set is advancing inside the live
+        // window: refund the slide budget (livelocks never reuse coverage).
+        pMap->slidesSinceService = 0;
         status = NV_OK;
         goto out;
     }
 
     if (pMap->winLen != 0)
     {
-        // Window live but not covering: sliding is M4; fail closed here.
-        if (nv_dynbar1_log_ratelimit())
+        // Window live but not covering: the window SLIDES.  The accessor's
+        // page tables still translate the old window's IOVAs, so UVM must
+        // revoke them before the BAR1 range is freed - a stale PTE would
+        // silently read whatever window later claims that range.  Protocol:
+        // the refusal reports the live window as the range to revoke and
+        // arms bEvictPending; the retry carrying bEvictCommit releases it
+        // and maps the new window within this same locked call.  Only the
+        // single serialized fault-service path of this record's own GPU can
+        // drive this protocol, so a commit without its refusal is a bug or
+        // a mode flip: fail closed.
+        if (!bEvictCommit)
         {
-            NV_PRINTF(LEVEL_ERROR,
-                      "DEMANDWIN: GPU%u->GPU%u hMem 0x%x request 0x%llx+0x%llx "
-                      "outside live window 0x%llx+0x%llx (refused; eviction "
-                      "is a later phase)\n",
-                      pMap->mappingGpuInstance,
-                      gpuGetInstance(pRemoteGpu), hDupMemory,
-                      offset, size, pMap->winStart, pMap->winLen);
+            if (pMap->slidesSinceService >= DYNBAR1_SLIDE_BUDGET)
+            {
+                // Refuse WITHOUT evict info: UVM's M2 law latches any demand
+                // failure that carries no slide protocol (demand_failed ->
+                // contained path, no second RM ask).  A slide storm with no
+                // coverage reuse is a working set that cannot fit one window,
+                // not a transient: sliding more cannot help it.
+                NV_PRINTF(LEVEL_ERROR,
+                          "DEMANDWIN: GPU%u->GPU%u hMem 0x%x slide budget %u "
+                          "exhausted at request 0x%llx+0x%llx (last window "
+                          "0x%llx+0x%llx); latching\n",
+                          pMap->mappingGpuInstance,
+                          gpuGetInstance(pRemoteGpu), hDupMemory,
+                          DYNBAR1_SLIDE_BUDGET, offset, size,
+                          pMap->winStart, pMap->winLen);
+                status = NV_ERR_INSUFFICIENT_RESOURCES;
+                goto out;
+            }
+            *pEvictBase = pMap->winStart;
+            *pEvictLen = pMap->winLen;
+            pMap->bEvictPending = NV_TRUE;
+            if (nv_dynbar1_log_ratelimit())
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                          "DEMANDWIN: GPU%u->GPU%u hMem 0x%x request "
+                          "0x%llx+0x%llx outside live window 0x%llx+0x%llx "
+                          "(slide: revoke 0x%llx+0x%llx then commit)\n",
+                          pMap->mappingGpuInstance,
+                          gpuGetInstance(pRemoteGpu), hDupMemory,
+                          offset, size, pMap->winStart, pMap->winLen,
+                          pMap->winStart, pMap->winLen);
+            }
+            status = NV_ERR_MORE_PROCESSING_REQUIRED;
+            goto out;
         }
-        status = NV_ERR_MORE_PROCESSING_REQUIRED;
-        goto out;
+
+        if (!pMap->bEvictPending)
+        {
+            status = NV_ERR_INVALID_STATE;
+            goto out;
+        }
+
+        // UVM guarantees the reported range's PTEs are revoked (and the
+        // TLB flushed) before it commits.  Window-only release: the record
+        // keeps its allocation reference and stays linked, so the establish
+        // path below remaps through the identical contract a fresh demand
+        // record follows (windowless-but-linked pMap).
+        status = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pMap,
+                                                  NV_TRUE);
+        if (status != NV_OK)
+        {
+            pMap->bTeardownFailed = NV_TRUE;
+            pMap->teardownStatus = status;
+            NV_PRINTF(LEVEL_ERROR,
+                      "DEMANDWIN: GPU%u->GPU%u hMem 0x%x window teardown for "
+                      "slide failed (%s); record poisoned\n",
+                      pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                      hDupMemory, nvstatusToString(status));
+            goto out;
+        }
+
+        NV_PRINTF(LEVEL_INFO,
+                  "DEMANDWIN: GPU%u->GPU%u hMem 0x%x window revoked for "
+                  "slide (was 0x%llx+0x%llx)\n",
+                  pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                  hDupMemory, pMap->winStart, pMap->winLen);
+        pMap->bEvictPending = NV_FALSE;
+        pMap->winStart = 0;
+        pMap->winLen = 0;
+        pMap->slidesSinceService++;
+        // fall through: the establish path below remaps at the new range
     }
 
-    // First demand fetch for this (allocation, accessor): establish a window
-    // at the requested range, extended to the policy cap when the allocation
-    // continues (never past its end), so subsequent touches inside the
-    // window are served by re-fetching PTEs, not by remapping.  size == 0
-    // means "to the end" (mirrors the gate's normalization).
+    // Establish the window for this (allocation, accessor) request: the
+    // FAULT-ANCHORED range [offset, offset + cap), clamped at the
+    // allocation end.  LAW (boot-45): never put a hard window boundary in
+    // the middle of a hot working set.  A grid-anchored variant (window =
+    // the cap-sized cell containing the offset, M4.1a) was tried and
+    // LIVELOCKED: grid-stride kernels keep resident warps on both sides of
+    // every fixed boundary, and each slide evicted the translations the
+    // other side had just installed - two blocks ping-ponged at ~95
+    // slides/s for 600 s with zero progress.  Fault anchoring instead
+    // extends forward from the wavefront, so concurrent accesses sharing a
+    // forward band never slide; tail-clamped churn at the allocation end
+    // stays bounded progress (boot-43: 508 slides, full 3 GB sweep in
+    // 442 ms).  Whatever churn remains is capped by DYNBAR1_SLIDE_BUDGET.
+    // size == 0 means "to the end" (mirrors the gate's normalization).
     if (offset >= allocSize)
     {
         status = NV_ERR_INVALID_BASE;
@@ -4646,6 +4757,7 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
     if (size > allocSize - offset)
         size = allocSize - offset;
 
+    winStart = offset;
     winLen = size;
     if (maxWinLen > winLen)
     {
@@ -4659,12 +4771,13 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         winLen = allocSize - offset;
 
     status = _nvGpuOpsDynBar1MapWindow(rmSubDevice, pMap, pMappingGpu,
-                                       offset, winLen, NV_TRUE);
+                                       winStart, winLen, NV_TRUE);
     if (status == NV_OK)
     {
         *pWindowDmaBase = pMap->windowDmaBase;
         *pWinOff = pMap->winStart;
         *pWinLen = pMap->winLen;
+        pMap->bEvictPending = NV_FALSE;
 
         NV_PRINTF(LEVEL_INFO,
                   "DEMANDWIN: GPU%u->GPU%u hMem 0x%x window established "
@@ -4806,7 +4919,7 @@ _nvGpuOpsDynBar1Destroy(subDeviceDesc *rmSubDevice, NvHandle hDupMemory)
         goto out;
     }
 
-    status = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pMap);
+    status = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pMap, NV_FALSE);
     if (status == NV_OK)
     {
         if (pPrev != NULL)
@@ -6295,6 +6408,7 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         {
             extern NvBool nv_dynbar1_log_ratelimit(void);
             NvBool bDemandFetch = NV_FALSE;
+            NvBool bDemandEvictCommit = NV_FALSE;
 
             // The phys-addrs consumer receives raw addresses, not PTEs; the
             // invalid-PTE treatment is not available there - refuse cleanly.
@@ -6316,14 +6430,17 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                 (pGpuExternalMappingInfo != NULL))
             {
                 bDemandFetch = pGpuExternalMappingInfo->bDynBar1DemandFetch;
+                bDemandEvictCommit = pGpuExternalMappingInfo->bDemandEvictCommit;
 
                 status = _nvGpuOpsDynBar1DemandGet(
                              vaSpace->device->rmSubDevice, pMappingGpu,
                              pAdjustedMemDesc->pGpu, pAdjustedMemDesc,
                              hMemory, bDemandFetch, offset, size,
-                             dynBar1PolicyCap,
+                             dynBar1PolicyCap, bDemandEvictCommit,
                              &dynBar1DmaBase, &dynBar1WinOff,
-                             &dynBar1WinLen);
+                             &dynBar1WinLen,
+                             &pGpuExternalMappingInfo->demandEvictBase,
+                             &pGpuExternalMappingInfo->demandEvictLength);
                 if (status != NV_OK)
                     goto freeGpaMemdesc;
 

@@ -501,6 +501,19 @@ typedef struct UvmGpuExternalMappingInfo_tag
     // a demand window instead of marker PTEs. NV_ERR_MORE_PROCESSING_REQUIRED
     // means RM could not establish a window (fail closed).
     NvBool bDynBar1DemandFetch;
+
+    // In (M4 sliding): NV_TRUE on the retry after UVM revoked its page-table
+    // entries for [demandEvictBase, +demandEvictLength) of the allocation and
+    // flushed the GPU TLB; RM frees that window and maps the requested range
+    // in one locked step. Committing without a preceding refusal fails
+    // closed.
+    NvBool bDemandEvictCommit;
+
+    // Out (M4 sliding): on NV_ERR_MORE_PROCESSING_REQUIRED with a non-zero
+    // demandEvictLength, the live window UVM must revoke (allocation offsets)
+    // before re-issuing the fetch with bDemandEvictCommit.
+    NvU64 demandEvictBase;
+    NvU64 demandEvictLength;
 } UvmGpuExternalMappingInfo;
 
 typedef struct UvmGpuExternalPhysAddrInfo_tag

@@ -97,7 +97,9 @@ typedef struct
 // that every PTE RM returned for it at map time is zero, and remembers what
 // is needed to re-query PTEs page-by-page later. The first GR fault fetches
 // PTEs through RM's demand path, which materializes a single window for the
-// mapping (extended to the policy cap); faults inside that window are then
+// mapping (fault-anchored [fault, fault+cap], sliding by evict-and-recommit
+// as touches move); faults
+// inside that window are then
 // served without remapping. A refused demand (budget or window outside the
 // touched range) fails the mapping closed permanently: its PTEs stay
 // invalid and later faults take the pre-existing contained-fatal path,
@@ -1556,14 +1558,225 @@ NV_STATUS uvm_api_unmap_external(UVM_UNMAP_EXTERNAL_PARAMS *params, struct file 
 }
 
 //
+// dynamic BAR1 P2P tier-2 M4.1b: range-limited PTE revocation for the slide
+// protocol.  Clears the PTEs backing [va_lo, va_hi) (page-aligned, inside
+// the map) and issues one TLB invalidate over exactly that span with the
+// downgrade membar.  Clear pushes chain through map->tracker, the
+// invalidate acquires them, and the helper fully waits before returning:
+// like the whole-vec clear it replaces, the caller is guaranteed no live
+// translations over the range on success - but a slide now costs
+// O(window) instead of O(mapping), and untouched regions keep their
+// translations (no re-fault churn in later passes).  On failure the queued
+// pushes stay tracked on map->tracker (waited at teardown); already-cleared
+// PTEs are all-zero, identical to the demand markers, so any subsequent
+// touch faults into the (about to be latched) contained path.
+//
+static NV_STATUS uvm_ext_map_demand_clear_range(uvm_va_range_external_t *external_range,
+                                                uvm_ext_gpu_map_t *map,
+                                                NvU64 va_lo,
+                                                NvU64 va_hi)
+{
+    uvm_page_table_range_vec_t *vec = &map->base.pt_range_vec;
+    uvm_page_tree_t *tree = vec->tree;
+    NvU64 page_size = vec->page_size;
+    NvU32 pte_size = uvm_mmu_pte_size(tree, page_size);
+    NvU32 max_ptes = (NvU32)(MAX_COPY_SIZE_PER_PUSH / pte_size);
+    uvm_membar_t membar = va_range_downgrade_membar(&external_range->va_range, map);
+    NvU64 cursor = map->base.node.start;
+    size_t r;
+    NV_STATUS status = NV_OK;
+
+    UVM_ASSERT(va_lo < va_hi);
+    UVM_ASSERT(IS_ALIGNED(va_lo, page_size) && IS_ALIGNED(va_hi, page_size));
+
+    for (r = 0; r < vec->range_count && status == NV_OK; r++) {
+        uvm_page_table_range_t *pt_range = &vec->ranges[r];
+        NvU64 range_size = uvm_page_table_range_size(pt_range);
+        NvU64 range_end = cursor + range_size;
+        NvU64 seg_lo, seg_hi;
+        NvU32 entry, remain;
+
+        if (range_end <= va_lo) {
+            cursor = range_end;
+            continue;
+        }
+        if (cursor >= va_hi)
+            break;
+
+        seg_lo = max_t(NvU64, va_lo, cursor);
+        seg_hi = min_t(NvU64, va_hi, range_end);
+
+        entry = (NvU32)((seg_lo - cursor) / page_size);
+        remain = (NvU32)((seg_hi - seg_lo) / page_size);
+
+        while (remain > 0) {
+            NvU32 n = min_t(NvU32, remain, max_ptes);
+            uvm_push_t push;
+            uvm_pte_batch_t pte_batch;
+
+            status = uvm_push_begin_acquire(tree->gpu->channel_manager,
+                                            UVM_CHANNEL_TYPE_MEMOPS,
+                                            &map->tracker,
+                                            &push,
+                                            "Clearing demand window PTEs [0x%llx, 0x%llx) on %s",
+                                            seg_lo, seg_hi, uvm_gpu_name(tree->gpu));
+            if (status != NV_OK)
+                return status;
+
+            uvm_pte_batch_begin(&push, &pte_batch);
+            uvm_pte_batch_clear_ptes(&pte_batch,
+                                     uvm_page_table_range_entry_address(tree, pt_range, entry),
+                                     0, pte_size, n);
+            uvm_pte_batch_end(&pte_batch);
+
+            uvm_push_end(&push);
+            uvm_tracker_overwrite_with_push(&map->tracker, &push);
+
+            entry += n;
+            remain -= n;
+        }
+
+        cursor = range_end;
+    }
+
+    if (status != NV_OK)
+        return status;
+
+    // One invalidate over the whole revoked span, ordered after every clear
+    // push by acquiring map->tracker.
+    {
+        uvm_push_t push;
+
+        status = uvm_push_begin_acquire(tree->gpu->channel_manager,
+                                        UVM_CHANNEL_TYPE_MEMOPS,
+                                        &map->tracker,
+                                        &push,
+                                        "Demand slide invalidate [0x%llx, 0x%llx) on %s",
+                                        va_lo, va_hi, uvm_gpu_name(tree->gpu));
+        if (status != NV_OK)
+            return status;
+
+        uvm_tlb_batch_single_invalidate(tree, &push, va_lo, va_hi - va_lo,
+                                        page_size, membar);
+
+        uvm_push_end(&push);
+        uvm_tracker_overwrite_with_push(&map->tracker, &push);
+    }
+
+    return uvm_tracker_wait(&map->tracker);
+}
+
+//
+// dynamic BAR1 P2P tier-2 M4 (window sliding). RM asked UVM to revoke the
+// translations for allocation range [evict_base, evict_base+evict_len)
+// because it must recycle that window's BAR1 range for a new demand fetch.
+// Every mapping of this allocation on this GPU overlapping the range has
+// exactly the overlapping PTEs cleared with the proper downgrade membar and
+// TLB invalidate (uvm_ext_map_demand_clear_range); the helper waits for its
+// GPU pushes before returning, so RM sees no live translation to the window
+// once this returns successfully.
+//
+// Any mapping of this allocation that lacks demand state cannot be proven
+// covered: fail closed (the caller latches and the containment path takes
+// over, per the demand livelock law).
+//
+// In-flight DATA reads that already translated through the window are the
+// same accepted race as map teardown (which presumes a quiescing client);
+// the faulting batch itself is stalled awaiting replay.
+//
+static NV_STATUS uvm_ext_map_demand_evict_window(uvm_va_range_external_t *external_range,
+                                                 uvm_gpu_t *gpu,
+                                                 uvm_ext_gpu_map_t *fault_map,
+                                                 NvU64 evict_base,
+                                                 NvU64 evict_len)
+{
+    uvm_ext_gpu_range_tree_t *range_tree = uvm_ext_gpu_range_tree(external_range, gpu);
+    uvm_range_tree_node_t *node;
+    NvU64 revoked_start = NV_U64_MAX;
+    NvU64 revoked_end = 0;
+    NV_STATUS status;
+
+    uvm_assert_rwsem_locked_read(&external_range->va_range.va_space->lock);
+
+    for (node = uvm_range_tree_iter_first(&range_tree->tree, 0, NV_U64_MAX);
+         node != NULL;
+         node = uvm_range_tree_iter_next(&range_tree->tree, node, NV_U64_MAX)) {
+        uvm_ext_gpu_map_t *map = uvm_ext_gpu_map_container(node);
+        NvU64 map_off, map_len, lo, hi;
+
+        if ((map->mem_handle == NULL) ||
+            (map->mem_handle->rm_handle != fault_map->mem_handle->rm_handle))
+            continue;
+
+        if (!map->dynbar1) {
+            UVM_ERR_PRINT("dynamic BAR1 P2P: demand slide on %s hit mapping [0x%llx, 0x%llx] without demand state; refusing\n",
+                          uvm_gpu_name(gpu), node->start, node->end);
+            return NV_ERR_INVALID_STATE;
+        }
+
+        map_off = map->dynbar1->map_offset;
+        map_len = node->end + 1 - node->start;
+
+        lo = max_t(NvU64, map_off, evict_base);
+        hi = min_t(NvU64, map_off + map_len, evict_base + evict_len);
+        if (hi <= lo)
+            continue;
+
+        // Serialize against any outstanding page-table work on this mapping.
+        status = uvm_tracker_wait(&map->tracker);
+        if (status != NV_OK)
+            return status;
+
+        if (map->need_l2_invalidate_at_unmap) {
+            // Same order as map teardown: drop peer cache lines before the
+            // translations go away.
+            status = uvm_mmu_l2_invalidate(gpu, UVM_APERTURE_PEER(0));
+            if (status != NV_OK)
+                return status;
+            map->need_l2_invalidate_at_unmap = false;
+        }
+
+        // M4.1b: revoke only the evicted window's translations.  The
+        // earlier whole-vec clear scaled with the mapping (a 3 GB mapping
+        // wiped 1536 PTEs per slide) and re-poisoned already-served blocks
+        // for the next pass; VA = node base + (alloc offset - map_offset).
+        status = uvm_ext_map_demand_clear_range(external_range, map,
+                                                node->start + (lo - map_off),
+                                                node->start + (hi - map_off));
+        if (status != NV_OK)
+            return status;
+
+        if (node->start < revoked_start)
+            revoked_start = node->start;
+        if (node->end + 1 > revoked_end)
+            revoked_end = node->end + 1;
+    }
+
+    if (revoked_end > revoked_start) {
+        // DBG-gated (uvm_debug_prints): slides fire in bursts (508 in a
+        // boot-43 mesh_evict run) and console writes cost fault-service
+        // time - same lesson as the M2 per-block line. Proof-of-slide when
+        // gated: toggle the sysfs param and rerun, count dmesg deltas.
+        UVM_DBG_PRINT("dynamic BAR1 P2P: demand window slid: revoked [0x%llx, 0x%llx) translations on %s (window was alloc [0x%llx, +0x%llx))\n",
+                      revoked_start, revoked_end, uvm_gpu_name(gpu),
+                      evict_base, evict_len);
+    }
+
+    return NV_OK;
+}
+
+//
 // dynamic BAR1 P2P tier-2 (RMDynBar1DemandWindow) demand-window fault
 // service. See the header comment in uvm_map_external.h.
 //
 // Servicing one faulting mapping page:
 //   1. Query the single PTE covering the faulted page from RM with
 //      bDynBar1DemandFetch set. RM uses the mapping's live BAR1 window if it
-//      covers the page, or materializes one (extended to the policy cap) on
-//      the first touch, and returns window-relative peer PTEs.
+//      covers the page, or slides the window to the fault-anchored
+//      [fault, fault+cap] range on
+//      the first touch (M4: refuse -> revoke -> commit; RM's
+//      DYNBAR1_SLIDE_BUDGET latches any slide storm without coverage
+//      reuse), and returns window-relative peer PTEs.
 //   2. Write the PTE into the accessor's page table and TLB-invalidate the
 //      page (an upgrade, so no membar is needed between write and
 //      invalidate; copy_ptes handles both in one push).
@@ -1573,6 +1786,13 @@ NV_STATUS uvm_api_unmap_external(UVM_UNMAP_EXTERNAL_PARAMS *params, struct file 
 // closes demand service for this mapping. Its marker PTEs stay in place and
 // subsequent faults take the pre-existing contained-fatal path with no
 // further RM calls, matching demand-disabled behavior.
+//
+// M4 exception (window sliding): when RM refuses ONLY because another range
+// of the same allocation holds the live window, it reports that window back
+// (demandEvictBase/Length). UVM revokes the window's translations on this
+// GPU (uvm_ext_map_demand_evict_window), re-issues the fetch with
+// bDemandEvictCommit, and RM swaps the window in one locked step. One slide
+// attempt per fault; any other failure still closes demand per the law above.
 //
 NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
                                            uvm_gpu_t *gpu,
@@ -1684,6 +1904,35 @@ NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
                                                                    alloc_offset,
                                                                    chunk_size,
                                                                    &mapping_info));
+
+    // M4 window sliding: RM refused because another range of this allocation
+    // holds the live window. Revoke the window's translations on this GPU
+    // (TLB flushed and fully waited), then commit the swap in one locked RM
+    // step. Single attempt only: any further refusal closes demand for this
+    // mapping (livelock law).
+    if ((status == NV_ERR_MORE_PROCESSING_REQUIRED) &&
+        (mapping_info.demandEvictLength != 0)) {
+        NvU64 evict_base = mapping_info.demandEvictBase;
+        NvU64 evict_len = mapping_info.demandEvictLength;
+
+        status = uvm_ext_map_demand_evict_window(uvm_va_range_to_external(va_range),
+                                                 gpu, ext_map,
+                                                 evict_base, evict_len);
+        if (status == NV_OK) {
+            mapping_info.bDemandEvictCommit = NV_TRUE;
+            mapping_info.numWrittenPtes = 0;
+            mapping_info.numRemainingPtes = 0;
+            mapping_info.demandEvictBase = 0;
+            mapping_info.demandEvictLength = 0;
+
+            status = uvm_rm_locked_call(nvUvmInterfaceGetExternalAllocPtes(gpu_va_space->duped_gpu_va_space,
+                                                                           ext_map->mem_handle->rm_handle,
+                                                                           alloc_offset,
+                                                                           chunk_size,
+                                                                           &mapping_info));
+        }
+    }
+
     if (status != NV_OK) {
         ext_map->dynbar1->demand_failed = true;
         UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE fetch [0x%llx, 0x%llx) on %s refused (%s); mapping [0x%llx, 0x%llx] demand closed (RM logged the reason)\n",
