@@ -1638,8 +1638,11 @@ _kbusDynBar1P2PRefusalReason
     // per-map checks in _nvGpuOpsDynBar1Create() refuse anything that
     // cannot fit (mapSize > BAR1 is NV_ERR_INVALID_ARGUMENT, and
     // _nvGpuOpsDynBar1BudgetReserve() enforces total windows <= BAR1
-    // minus the runtime reserve, leaving the pair usable).  Unarmed GPUs
-    // keep the stock refusal: without the key this path is not reached
+    // minus the runtime reserve, leaving the pair usable).  Branch law v4
+    // (see nvGpuOpsGetExternalAllocPtesOrPhysAddrs): whole-extent mirrors
+    // of allocations larger than BAR1 bypass windowing entirely and map
+    // with INVALID PTEs, so the allocation itself never fails.  Unarmed
+    // GPUs keep the stock refusal: without the key this path is not reached
     // and the pair requires static BAR1, which itself requires a BAR1
     // that covers the FB.
     if (kbusGetPciBarSize(pKernelBus, 1) < (pMemoryManager->Ram.fbAddrSpaceSizeMb << 20))

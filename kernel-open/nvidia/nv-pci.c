@@ -5971,7 +5971,8 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
      * slot: m slots need (m+1)*S of window.
      */
     {
-        int slots = nplan;   /* each planned GPU wants one aligned block */
+        int slots = 0;  /* boot footprints already at/over target size */
+        u64 small_need = 0;
         struct pci_dev *g2 = NULL;
 
         /*
@@ -6017,10 +6018,23 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
                     (r->flags & (IORESOURCE_WINDOW | IORESOURCE_UNSET)) ||
                     resource_size(r) == 0)
                     continue;
-                slots += (int)(resource_size(r) / target) + 1;
+                if (resource_size(r) >= target)
+                    slots += (int)(resource_size(r) / target) + 1;
+                else
+                    small_need += ALIGN(resource_size(r), SZ_1M);
             }
         }
-        need = (u64)(slots + 1) * target + SZ_128M; /* free-slot safety + siblings/ROM slack */
+        /*
+         * Boot-33: the old (slots+1)*S charged every sub-target BAR (boot
+         * footprints, aux BARs, audio) as a FULL target block - invisible
+         * at 8G where it over-charged 10 small BARs into a lucky 88G ask,
+         * fatal at 16G where the same count demanded 176G and no aperture
+         * on this host has that gap.  Honest envelope, never an undersize
+         * (boot-6 law: silent alignalloc failure is worse than a refusal):
+         * every planned BAR1 lands as a 2*target aligned block at re-add,
+         * small BARs cost their true bytes, plus one target of slack.
+         */
+        need = (u64)(slots + nplan * 2 + 1) * target + small_need + SZ_128M;
     }
 
     /*

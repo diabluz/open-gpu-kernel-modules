@@ -4933,7 +4933,8 @@ nvGpuOpsBuildExternalAllocPtes
     NvU32          peerId,
     gpuExternalMappingInfo *pGpuExternalMappingInfo,
     RmPhysAddr     dynBar1DmaBase,
-    NvBool         bDynBar1Mapped
+    NvBool         bDynBar1Mapped,
+    NvBool         bDynBar1Unwindowed
 )
 {
     NV_STATUS               status              = NV_OK;
@@ -5248,6 +5249,11 @@ nvGpuOpsBuildExternalAllocPtes
                                 mappingPageSize, pteCount),
                             done);
     }
+    else if (bDynBar1Unwindowed)
+    {
+        // Branch law v4: every PTE is stored INVALID below; the raw FB
+        // addresses stay unencoded and unused on purpose.
+    }
     else if (isBar1P2PSupported)
     {
         OBJGPU *pRemoteGpu = pMemDesc->pGpu;
@@ -5382,7 +5388,16 @@ nvGpuOpsBuildExternalAllocPtes
             }
         }
 
-        portMemCopy(&pGpuExternalMappingInfo->pteBuffer[iter * skipPteCount], pLevelFmt->entrySize, pte.v8, pLevelFmt->entrySize);
+        if (bDynBar1Unwindowed)
+        {
+            // SW state 0 = INVALID: installed peer VA is present-not-mapped,
+            // any peer touch faults contained (branch law v4).
+            portMemSet(&pGpuExternalMappingInfo->pteBuffer[iter * skipPteCount], 0, pLevelFmt->entrySize);
+        }
+        else
+        {
+            portMemCopy(&pGpuExternalMappingInfo->pteBuffer[iter * skipPteCount], pLevelFmt->entrySize, pte.v8, pLevelFmt->entrySize);
+        }
 
         offset += mappingPageSize;
     }
@@ -5677,6 +5692,7 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
     OBJGPU *pMappingGpu = NULL;
     RmPhysAddr dynBar1DmaBase = 0;
     NvBool dynBar1Mapped = NV_FALSE;
+    NvBool bDynBar1Unwindowed = NV_FALSE;
     NvU32 peerId = 0;
     NvBool isSliSupported = NV_FALSE;
     NvBool isPeerSupported = NV_FALSE;
@@ -5912,17 +5928,61 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
             goto freeGpaMemdesc;
         }
 
-        status = _nvGpuOpsDynBar1GetOrCreate(vaSpace->device->rmSubDevice,
-                                             pMappingGpu,
-                                             pAdjustedMemDesc->pGpu,
-                                             pAdjustedMemDesc,
-                                             hMemory,
-                                             &dynBar1DmaBase);
-        if (status != NV_OK)
-            goto freeGpaMemdesc;
+        //
+        // Branch law v4 (supersedes port-map requirement 4): an allocation
+        // whose full extent can never fit the owner BAR1 is not a P2P
+        // decision at all - the allocation exists regardless of who has
+        // peer access enabled.  EVERY mirror of such an allocation (any
+        // offset/range: CUDA passes user-request sizes that may round
+        // below the rounded-up memdesc size, so no whole-extent test can
+        // be relied on) maps with INVALID (zero) PTEs instead of failing:
+        // the peer VA is installed but not present, so an actual peer
+        // touch faults contained to the accessing context, while the
+        // local cudaMalloc of the full buffer succeeds like it does on
+        // stock.  Windowable allocations keep the strict Method-3 window +
+        // budget contract (requirement 6's oversubscription refusal stands).
+        //
+        if (dynamicAllocSize > kbusGetPciBarSize(
+                GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1))
+        {
+            extern NvBool nv_dynbar1_log_ratelimit(void);
 
-        // IOVA zero is valid; do not use the address as a mode flag.
-        dynBar1Mapped = NV_TRUE;
+            // The phys-addrs consumer receives raw addresses, not PTEs; the
+            // invalid-PTE treatment is not available there - refuse cleanly.
+            if (pGpuExternalPhysAddrInfo != NULL)
+            {
+                status = NV_ERR_NOT_SUPPORTED;
+                goto freeGpaMemdesc;
+            }
+
+            if (nv_dynbar1_log_ratelimit())
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                          "METHOD3: GPU%u alloc 0x%llx is never windowable "
+                          "(exceeds owner BAR1 0x%llx): mirror mapped without "
+                          "a window (peer access will fault, alloc valid) v4\n",
+                          gpuGetInstance(pAdjustedMemDesc->pGpu),
+                          dynamicAllocSize,
+                          kbusGetPciBarSize(
+                              GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1));
+            }
+
+            bDynBar1Unwindowed = NV_TRUE;
+        }
+        else
+        {
+            status = _nvGpuOpsDynBar1GetOrCreate(vaSpace->device->rmSubDevice,
+                                                 pMappingGpu,
+                                                 pAdjustedMemDesc->pGpu,
+                                                 pAdjustedMemDesc,
+                                                 hMemory,
+                                                 &dynBar1DmaBase);
+            if (status != NV_OK)
+                goto freeGpaMemdesc;
+
+            // IOVA zero is valid; do not use the address as a mode flag.
+            dynBar1Mapped = NV_TRUE;
+        }
     }
 
     if (pGpuExternalMappingInfo != NULL)
@@ -5939,7 +5999,8 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                                                 isBar1P2PSupported,
                                                 peerId,
                                                 pGpuExternalMappingInfo,
-                                                dynBar1DmaBase, dynBar1Mapped);
+                                                dynBar1DmaBase, dynBar1Mapped,
+                                                bDynBar1Unwindowed);
     }
 
     if (pGpuExternalPhysAddrInfo != NULL)
@@ -12185,7 +12246,7 @@ NV_STATUS nvGpuOpsGetChannelResourcePtes(struct gpuAddressSpace *vaSpace,
 
     status = nvGpuOpsBuildExternalAllocPtes(pVAS, vaSpace->device->session, pMappingGpu, pMemDesc, NULL,
                                             offset, size, NV_FALSE, NV_FALSE,
-                                            NV_FALSE, 0, pGpuExternalMappingInfo, 0, NV_FALSE);
+                                            NV_FALSE, 0, pGpuExternalMappingInfo, 0, NV_FALSE, NV_FALSE);
 
     _nvGpuOpsLocksRelease(&acquiredLocks);
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
