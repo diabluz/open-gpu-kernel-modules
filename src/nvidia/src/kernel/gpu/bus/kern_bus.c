@@ -29,7 +29,6 @@
 #include "mem_mgr/gpu_vaspace.h"
 #include "gpu/mmu/kern_gmmu.h"
 #include "gpu/bus/kern_bus.h"
-#include "p3_probe.h"
 #include "kernel/gpu/mem_mgr/mem_mgr.h"
 #include "kernel/gpu/mem_sys/kern_mem_sys.h"
 #include "platform/chipset/chipset.h"
@@ -301,11 +300,6 @@ kbusSetupPeerBarAccess_IMPL
     NV_STATUS          status;
     MEMORY_DESCRIPTOR *pMemDesc = *ppMemDesc;
     IOVAMAPPING       *pIovaMapping;
-
-    NV_PRINTF(LEVEL_ERROR,
-              "P2PDBG baraccess base=0x%llx size=0x%llx local=%x remote_fb=0x%llx\n",
-              base, size, gpuGetInstance(pLocalGpu),
-              gpumgrGetGpuPhysFbAddr(pRemoteGpu));
 
     NV_ASSERT_OR_RETURN(((base & RM_PAGE_MASK) == 0), ~0ULL);
 
@@ -1036,11 +1030,6 @@ kbusMapFbApertureSingle_IMPL
         flags | BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA, pDevice));
     *pLength = memRange.size;
     *pAperOffset = memRange.start;
-    P3_PROBE(P3_TAG_MAP,
-             "MapFbApSingle: gpu=%u %s aper=0x%llx len=0x%llx",
-             gpuGetInstance(pGpu),
-             (pMemDesc->pGpu == pGpu) ? "local" : "PEER",
-             *pAperOffset, *pLength);
     return NV_OK;
 }
     

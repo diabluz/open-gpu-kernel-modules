@@ -57,7 +57,6 @@
 #include "ctrl/ctrl2080/ctrl2080fla.h" // NV2080_CTRL_CMD_FLA_SETUP_INSTANCE_MEM_BLOCK
 
 #include "nvrm_registry.h"
-#include "p3_probe.h"
 
  // Defines for P2P
 #define HOPPER_MAX_WRITE_MAILBOX_ADDR(pGpu)                                         \
@@ -1601,8 +1600,6 @@ _kbusDynBar1P2PRefusalReason
     KernelBus *pKernelBus
 )
 {
-    extern unsigned long long nv_dynbar1_calib;
-    extern unsigned long long nv_dynbar1_delta;
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
     NvU32 regVal;
 
@@ -1654,12 +1651,6 @@ _kbusDynBar1P2PRefusalReason
                   gpuGetInstance(pGpu));
     }
 
-    // _nvGpuOpsDynBar1Create() refuses every window while either is set.
-    if ((nv_dynbar1_calib != 0) || (nv_dynbar1_delta != 0))
-    {
-        return "nv_dynbar1_calib or nv_dynbar1_delta is not 0";
-    }
-
     return NULL;
 }
 
@@ -1697,10 +1688,6 @@ kbusIsPcieBar1P2PMappingSupported_GH100
         if ((pKernelBif0->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_BAR1) &&
             !pKernelBus0->getProperty(pKernelBus0, PDB_PROP_KBUS_SUPPORT_BAR1_P2P_BY_DEFAULT))
         {
-            P3_PROBE(P3_TAG_PEERQ,
-                     "P2PQ gate1 fail: pcieP2PType=0x%x pdbBar1Default=%d",
-                     pKernelBif0->pcieP2PType,
-                     (NvU32)pKernelBus0->getProperty(pKernelBus0, PDB_PROP_KBUS_SUPPORT_BAR1_P2P_BY_DEFAULT));
             return NV_FALSE;
         }
     }
@@ -1730,10 +1717,6 @@ kbusIsPcieBar1P2PMappingSupported_GH100
     if ((pKernelBus0->p2pPcie.peerNumberMask[gpuInst1] != 0) ||
         (pKernelBus1->p2pPcie.peerNumberMask[gpuInst0] != 0))
     {
-        P3_PROBE(P3_TAG_PEERQ,
-                 "P2PQ mailbox mask set: GPU%u->%u mask=0x%x, GPU%u->%u mask=0x%x",
-                 gpuInst0, gpuInst1, pKernelBus0->p2pPcie.peerNumberMask[gpuInst1],
-                 gpuInst1, gpuInst0, pKernelBus1->p2pPcie.peerNumberMask[gpuInst0]);
         return NV_FALSE;
     }
 
@@ -1755,7 +1738,6 @@ kbusIsPcieBar1P2PMappingSupported_GH100
             if (kbusIsStaticBar1Enabled(pGpu0, pKernelBus0) &&
                 kbusIsStaticBar1Enabled(pGpu1, pKernelBus1))
             {
-                P3_PROBE(P3_TAG_PEERQ, "P2PQ static path: GPU%u->GPU%u", gpuInst0, gpuInst1);
                 return NV_TRUE;
             }
 
@@ -1771,8 +1753,6 @@ kbusIsPcieBar1P2PMappingSupported_GH100
                 if (pReason != NULL)
                 {
                     dynBar1P2PLogRefusal(pGpus[i], pReason, gpuInst0, gpuInst1);
-                    P3_PROBE(P3_TAG_PEERQ, "P2PQ dynbar1 refused: GPU%u: %s",
-                             gpuGetInstance(pGpus[i]), pReason);
                     return NV_FALSE;
                 }
             }
@@ -1785,7 +1765,6 @@ kbusIsPcieBar1P2PMappingSupported_GH100
             }
         }
 
-        P3_PROBE(P3_TAG_PEERQ, "P2PQ supported: GPU%u->GPU%u", gpuInst0, gpuInst1);
     }
 
     return NV_TRUE;

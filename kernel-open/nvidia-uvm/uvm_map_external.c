@@ -914,6 +914,7 @@ static NV_STATUS uvm_ext_gpu_map_split(uvm_range_tree_t *tree,
     // wait for any uncompleted work prior to the split.
     status = uvm_tracker_init_from(&new->tracker, &existing_map->tracker);
     if (status != NV_OK) {
+        uvm_kvfree(new->dynbar1);
         uvm_kvfree(new);
         return status;
     }
@@ -923,6 +924,7 @@ static NV_STATUS uvm_ext_gpu_map_split(uvm_range_tree_t *tree,
                                                   &new->base.pt_range_vec);
     if (status != NV_OK) {
         uvm_tracker_deinit(&new->tracker);
+        uvm_kvfree(new->dynbar1);
         uvm_kvfree(new);
         return status;
     }

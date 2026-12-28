@@ -123,19 +123,10 @@
 
 MODULE_LICENSE("Dual MIT/GPL");
 
-// Dynamic BAR1 P2P controls. Calibration inputs are read-only and are refused
-// by the window allocator when non-zero; they must never redirect peer writes.
-unsigned long long nv_dynbar1_calib = 0;
-module_param(nv_dynbar1_calib, ullong, 0444);
-MODULE_PARM_DESC(nv_dynbar1_calib, "dynbar1 debug delta; must be 0");
-
+// Dynamic BAR1 P2P controls.
 unsigned int nv_dynbar1_reserve_mb = 64;
 module_param(nv_dynbar1_reserve_mb, uint, 0644);
 MODULE_PARM_DESC(nv_dynbar1_reserve_mb, "dynbar1 P2P budget reserve in MiB");
-
-unsigned long long nv_dynbar1_delta = 0;
-module_param(nv_dynbar1_delta, ullong, 0444);
-MODULE_PARM_DESC(nv_dynbar1_delta, "dynbar1 debug delta; must be 0");
 
 int nv_dynbar1_rm_p2p_refused = 0;
 module_param(nv_dynbar1_rm_p2p_refused, int, 0444);

@@ -4203,8 +4203,6 @@ _nvGpuOpsDynBar1MapWindow(subDeviceDesc *rmSubDevice,
                           NvU64 winLen,
                           NvBool bLinked)
 {
-    extern unsigned long long nv_dynbar1_calib;
-    extern unsigned long long nv_dynbar1_delta;
     NV_STATUS status = NV_OK;
     NV_STATUS cleanupStatus;
     OBJGPU *pRemoteGpu = pMap->pRemoteGpu;
@@ -4245,10 +4243,6 @@ _nvGpuOpsDynBar1MapWindow(subDeviceDesc *rmSubDevice,
         return NV_ERR_NOT_SUPPORTED;
 
     if (pMappingGpu->busInfo.iovaspaceId == NV_IOVA_DOMAIN_NONE)
-        return NV_ERR_NOT_SUPPORTED;
-
-    // Calibration knobs can displace peer writes; never use them for a window.
-    if ((nv_dynbar1_calib != 0) || (nv_dynbar1_delta != 0))
         return NV_ERR_NOT_SUPPORTED;
 
     // 2 MB alignment keeps a demand window congruent with the accessor's
