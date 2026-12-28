@@ -150,6 +150,10 @@ typedef struct
     // Refcount for this handle/allocation. The refcount is used when external
     // ranges are split, resulting in two ranges using the same physical allocation.
     nv_kref_t ref_count;
+
+    // Dynamic BAR1 demand failure is shared by all split mappings using this
+    // duplicated handle. It is protected by the GPU range-tree lock.
+    bool dynbar1_demand_failed;
 } uvm_ext_gpu_mem_handle;
 
 // Common base for per-GPU range trees of sub-range mappings.

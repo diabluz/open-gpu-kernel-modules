@@ -57,7 +57,8 @@ static uvm_gpu_range_tree_t *uvm_ext_gpu_range_tree(uvm_va_range_external_t *ext
 // mapping (including mappings whose demand was refused, which keep their
 // marker PTEs and fall into the standard contained-fatal path); the caller
 // then continues its normal handling unchanged.
-// The caller must hold the VA space lock for read.
+// The caller must hold the VA space lock for read. The function takes the
+// external mapping's range-tree lock for the complete lookup/service operation.
 NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
                                            uvm_gpu_t *gpu,
                                            NvU64 fault_addr,

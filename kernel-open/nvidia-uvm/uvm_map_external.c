@@ -101,13 +101,14 @@ typedef struct
 // as touches move); faults
 // inside that window are then
 // served without remapping. A refused demand (budget or window outside the
-// touched range) fails the mapping closed permanently: its PTEs stay
-// invalid and later faults take the pre-existing contained-fatal path,
-// identical to a demand-disabled boot.
+// touched range) fails the duplicated allocation's demand state closed
+// permanently, including across mapping splits: its PTEs stay invalid and
+// later faults take the pre-existing contained-fatal path, identical to a
+// demand-disabled boot.
 //
 typedef struct uvm_ext_map_dynbar1_struct {
-    bool demand_failed;             // RM refused; stop asking (fail closed)
     NvU64 map_offset;               // offset of base.node.start in the alloc
+    NvU64 alloc_size;               // logical allocation size used by RM
     uvm_map_rm_params_t map_params; // RM mapping attributes for PTE queries
 } uvm_ext_map_dynbar1_t;
 
@@ -119,12 +120,10 @@ static uvm_ext_map_dynbar1_t *uvm_ext_map_dynbar1_clone(const uvm_ext_map_dynbar
     if (!dst)
         return NULL;
 
-    // demand_failed is intentionally not copied across a split: the split
-    // halves are new mappings with their own fault patterns. It is never set
-    // before the first fault on the original, and splits of a mapping with
-    // faults are not expected; keeping both halves eligible is the safe
-    // direction (refusals re-close each half independently).
+    // The demand-failure latch lives in the shared mem_handle, so split halves
+    // retain the same fail-closed state without copying mutable state here.
     dst->map_offset = map_offset;
+    dst->alloc_size = src->alloc_size;
     dst->map_params = src->map_params;
     return dst;
 }
@@ -641,6 +640,8 @@ NV_STATUS uvm_va_range_map_rm_allocation(uvm_va_range_t *va_range,
             }
             else {
                 dynbar1->map_offset = map_rm_params->map_offset;
+                // RM clamps demand windows to this logical allocation extent.
+                dynbar1->alloc_size = mem_info->size;
                 dynbar1->map_params = *map_rm_params;
                 ext_gpu_map->dynbar1 = dynbar1;
 
@@ -855,6 +856,8 @@ static uvm_ext_gpu_map_t *uvm_va_range_ext_gpu_map(uvm_va_range_external_t *exte
 
     range_tree = uvm_ext_gpu_range_tree(external_range, mapping_gpu);
 
+    uvm_assert_mutex_locked(&range_tree->lock);
+
     if (uvm_processor_mask_test(&external_range->mapped_gpus, mapping_gpu->id)) {
         UVM_ASSERT(!uvm_range_tree_empty(&range_tree->tree));
         node = uvm_range_tree_find(&range_tree->tree, addr);
@@ -897,8 +900,8 @@ static NV_STATUS uvm_ext_gpu_map_split(uvm_range_tree_t *tree,
     new->is_fabricmem = existing_map->is_fabricmem;
     new->need_l2_invalidate_at_unmap = existing_map->need_l2_invalidate_at_unmap;
 
-    // dynamic BAR1 P2P tier-2: the upper half keeps demand eligibility with
-    // its own window state (its faults may be refused independently).
+    // dynamic BAR1 P2P tier-2: the upper half keeps demand eligibility and
+    // shares the lower half's mem_handle, including its failure latch.
     if (existing_map->dynbar1) {
         new->dynbar1 = uvm_ext_map_dynbar1_clone(existing_map->dynbar1,
                                                  existing_map->dynbar1->map_offset +
@@ -1703,6 +1706,7 @@ static NV_STATUS uvm_ext_map_demand_evict_window(uvm_va_range_external_t *extern
     NV_STATUS status;
 
     uvm_assert_rwsem_locked_read(&external_range->va_range.va_space->lock);
+    uvm_assert_mutex_locked(&range_tree->lock);
 
     for (node = uvm_range_tree_iter_first(&range_tree->tree, 0, NV_U64_MAX);
          node != NULL;
@@ -1789,9 +1793,10 @@ static NV_STATUS uvm_ext_map_demand_evict_window(uvm_va_range_external_t *extern
 //   3. Order the batch's fault replay behind the push (out_tracker).
 //
 // Any refusal (RM policy, zero PTEs returned, write failure) permanently
-// closes demand service for this mapping. Its marker PTEs stay in place and
-// subsequent faults take the pre-existing contained-fatal path with no
-// further RM calls, matching demand-disabled behavior.
+// closes demand service for this duplicated allocation, including all split
+// mappings sharing its mem_handle. Marker PTEs stay in place and subsequent
+// faults take the pre-existing contained-fatal path with no further RM calls,
+// matching demand-disabled behavior.
 //
 // M4 exception (window sliding): when RM refuses ONLY because another range
 // of the same allocation holds the live window, it reports that window back
@@ -1809,6 +1814,7 @@ NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
 {
     uvm_va_range_t *va_range;
     uvm_ext_gpu_map_t *ext_map;
+    uvm_ext_gpu_range_tree_t *range_tree;
     uvm_gpu_va_space_t *gpu_va_space;
     uvm_page_tree_t *page_tree;
     uvm_page_table_range_vec_t *pt_range_vec;
@@ -1831,13 +1837,25 @@ NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
     if (!va_range || (va_range->type != UVM_VA_RANGE_TYPE_EXTERNAL))
         return NV_ERR_INVALID_ADDRESS;
 
+    // The VA-space read lock keeps the external range alive.  The per-GPU
+    // range-tree mutex must additionally be held from lookup through all uses
+    // of ext_map: map/unmap/split and window eviction mutate or traverse the
+    // same tree, and teardown can free the mapping.
+    range_tree = uvm_ext_gpu_range_tree(uvm_va_range_to_external(va_range), gpu);
+    uvm_mutex_lock(&range_tree->lock);
+
     ext_map = uvm_va_range_ext_gpu_map(uvm_va_range_to_external(va_range), gpu, fault_addr);
-    if (!ext_map || !ext_map->dynbar1 || ext_map->dynbar1->demand_failed)
-        return NV_ERR_INVALID_ADDRESS;
+    if (!ext_map || !ext_map->dynbar1 || !ext_map->mem_handle ||
+        ext_map->mem_handle->dynbar1_demand_failed) {
+        status = NV_ERR_INVALID_ADDRESS;
+        goto out_unlock;
+    }
 
     gpu_va_space = uvm_gpu_va_space_get(va_space, gpu);
-    if (!gpu_va_space)
-        return NV_ERR_INVALID_ADDRESS;
+    if (!gpu_va_space) {
+        status = NV_ERR_INVALID_ADDRESS;
+        goto out_unlock;
+    }
 
     page_tree = &gpu_va_space->page_tables;
     pt_range_vec = &ext_map->base.pt_range_vec;
@@ -1846,6 +1864,21 @@ NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
     pte_size = uvm_mmu_pte_size(page_tree, page_size);
 
     UVM_ASSERT(ext_map->mem_handle);
+
+    // RM requires the demand offset and the final window length to be 2 MiB
+    // aligned. RM may extend a request to its policy cap and then clamp it to
+    // the logical allocation end, so checking only chunk_size is insufficient.
+    // Restrict demand service to layouts for which all of those values are
+    // aligned. Unsupported mappings keep their marker PTEs and use the existing
+    // contained-fault path; this policy limitation must not latch failure.
+    if ((ext_map->dynbar1->alloc_size == 0) ||
+        !IS_ALIGNED(ext_map->dynbar1->alloc_size, UVM_PAGE_SIZE_2M) ||
+        !IS_ALIGNED(ext_map->dynbar1->map_offset, UVM_PAGE_SIZE_2M) ||
+        !IS_ALIGNED(node->start, UVM_PAGE_SIZE_2M) ||
+        !IS_ALIGNED(uvm_range_tree_node_size(node), UVM_PAGE_SIZE_2M)) {
+        status = NV_ERR_INVALID_ADDRESS;
+        goto out_unlock;
+    }
 
     //
     // Fill granularity is one 2 MB block: it matches the windowing
@@ -1865,14 +1898,17 @@ NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
         // A demand mapping's node boundaries are allocation-page multiples
         // (>= 2 MB), so this cannot truncate mid-block. If it somehow does,
         // leave the mapping untouched (contained path handles it).
-        return NV_ERR_INVALID_ADDRESS;
+        status = NV_ERR_INVALID_ADDRESS;
+        goto out_unlock;
     }
 
     num_ptes = chunk_size / page_size;
 
     pte_bits = uvm_kvmalloc(num_ptes * pte_size);
-    if (!pte_bits)
-        return NV_ERR_NO_MEMORY;    // transient; mapping stays armed
+    if (!pte_bits) {
+        status = NV_ERR_NO_MEMORY;    // transient; mapping stays armed
+        goto out_unlock;
+    }
 
     // Locate the page table range and entry covering the block start. The
     // vec's ranges tile [node->start, node->end] contiguously in order.
@@ -1940,24 +1976,25 @@ NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
     }
 
     if (status != NV_OK) {
-        ext_map->dynbar1->demand_failed = true;
+        ext_map->mem_handle->dynbar1_demand_failed = true;
         UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE fetch [0x%llx, 0x%llx) on %s refused (%s); mapping [0x%llx, 0x%llx] demand closed (RM logged the reason)\n",
                       chunk_start, chunk_end, uvm_gpu_name(gpu),
                       nvstatusToString(status), node->start, node->end);
         uvm_kvfree(pte_bits);
-        return status;
+        goto out_unlock;
     }
 
     if ((mapping_info.numWrittenPtes != num_ptes) || (mapping_info.numRemainingPtes != 0)) {
         // RM did not serve the whole block (mode flip or spurious response).
         // Close demand; marker PTEs stay in place.
-        ext_map->dynbar1->demand_failed = true;
+        ext_map->mem_handle->dynbar1_demand_failed = true;
         UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE fetch [0x%llx, 0x%llx) on %s served %llu/%llu PTEs (remaining=%llu); mapping [0x%llx, 0x%llx] demand closed\n",
                       chunk_start, chunk_end, uvm_gpu_name(gpu),
                       mapping_info.numWrittenPtes, num_ptes, mapping_info.numRemainingPtes,
                       node->start, node->end);
         uvm_kvfree(pte_bits);
-        return NV_ERR_INVALID_ADDRESS;
+        status = NV_ERR_INVALID_ADDRESS;
+        goto out_unlock;
     }
 
     {
@@ -1980,12 +2017,13 @@ NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
         }
 
         if (bogus) {
-            ext_map->dynbar1->demand_failed = true;
+            ext_map->mem_handle->dynbar1_demand_failed = true;
             UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE fetch [0x%llx, 0x%llx) on %s returned marker bits; mapping [0x%llx, 0x%llx] demand closed\n",
                           chunk_start, chunk_end, uvm_gpu_name(gpu),
                           node->start, node->end);
             uvm_kvfree(pte_bits);
-            return NV_ERR_INVALID_ADDRESS;
+            status = NV_ERR_INVALID_ADDRESS;
+            goto out_unlock;
         }
     }
 
@@ -2047,14 +2085,15 @@ free_ptes:
     uvm_kvfree(pte_bits);
 
     if (status != NV_OK) {
-        if (ext_map->dynbar1 && !ext_map->dynbar1->demand_failed && status != NV_ERR_NO_MEMORY)
-            ext_map->dynbar1->demand_failed = true;
+        if (ext_map->dynbar1 && ext_map->mem_handle &&
+            !ext_map->mem_handle->dynbar1_demand_failed && status != NV_ERR_NO_MEMORY)
+            ext_map->mem_handle->dynbar1_demand_failed = true;
         if (status != NV_ERR_NO_MEMORY) {
             UVM_ERR_PRINT("dynamic BAR1 P2P: demand PTE write for [0x%llx, 0x%llx) on %s failed (%s); demand closed\n",
                           chunk_start, chunk_end, uvm_gpu_name(gpu),
                           nvstatusToString(status));
         }
-        return status;
+        goto out_unlock;
     }
 
     // Order the batch's fault replay behind the PTE write and TLB
@@ -2063,7 +2102,7 @@ free_ptes:
     if (status != NV_OK) {
         status = uvm_tracker_wait(&ext_map->tracker);
         if (status != NV_OK)
-            return status;
+            goto out_unlock;
     }
     status = NV_OK;
 
@@ -2075,5 +2114,9 @@ free_ptes:
     // M2 acceptance on boot-38/39 already proved the path line-by-line.
     UVM_DBG_PRINT("dynamic BAR1 P2P: demand-served block [0x%llx, 0x%llx) of mapping [0x%llx, 0x%llx] on %s\n",
                    chunk_start, chunk_end, node->start, node->end, uvm_gpu_name(gpu));
-    return NV_OK;
+    status = NV_OK;
+
+out_unlock:
+    uvm_mutex_unlock(&range_tree->lock);
+    return status;
 }
