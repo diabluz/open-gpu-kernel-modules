@@ -132,7 +132,34 @@ int nv_dynbar1_rm_p2p_refused = 0;
 module_param(nv_dynbar1_rm_p2p_refused, int, 0444);
 MODULE_PARM_DESC(nv_dynbar1_rm_p2p_refused, "Read-only RM BAR1 P2P refusal counter");
 
-static DEFINE_RATELIMIT_STATE(nv_dynbar1_log_rs, 5 * HZ, 10);
+/*
+ * Census law: a refusal must name its own cause even during a demotion
+ * storm.  The 10/5s budget let a 105-print map phase swallow the single
+ * line that explained a context death (steer-J @16G post-mortem,
+ * 2026-12-29: the killer fair-share refusal never reached the log).
+ * 200/5s keeps a pathological 40k-event storm bounded at ~40 lines/s
+ * while a normal wave/gauntlet prints every census line it makes.
+ */
+static DEFINE_RATELIMIT_STATE(nv_dynbar1_log_rs, 5 * HZ, 200);
+
+/*
+ * Steady-service budget (M10.2): the fair-share-refusal + v5-demotion
+ * pair and the shrink-to-fit line are the DESIGNED overflow route once
+ * every group has filled its eager share (a Qwen load emits >200 of
+ * them and all are served - service, not failure).  They share their
+ * own smaller budget so they cannot shout down the failure bucket above
+ * (which the steer-J post-mortem made loud on purpose), and so a full
+ * aperture doesn't wall the console.  The pair's arrivals alternate per
+ * record, so one shared bucket prints a clean pair prefix and cuts the
+ * tail - the cause stays named, the count lives in the journal.
+ */
+static DEFINE_RATELIMIT_STATE(nv_dynbar1_steady_rs, 5 * HZ, 20);
+
+NvBool nv_dynbar1_steady_ratelimit(void);
+NvBool nv_dynbar1_steady_ratelimit(void)
+{
+    return __ratelimit(&nv_dynbar1_steady_rs) ? NV_TRUE : NV_FALSE;
+}
 
 NvBool nv_dynbar1_log_ratelimit(void);
 NvBool nv_dynbar1_log_ratelimit(void)

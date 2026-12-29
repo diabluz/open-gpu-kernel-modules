@@ -3971,6 +3971,7 @@ _nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU32 accessorInst,
 {
     extern unsigned int nv_dynbar1_reserve_mb;
     extern NvBool nv_dynbar1_log_ratelimit(void);
+    extern NvBool nv_dynbar1_steady_ratelimit(void);
     NvU32 remoteInst = gpuGetInstance(pRemoteGpu);
     NvU32 reserveMb = nv_dynbar1_reserve_mb;
     NvU64 reserve;
@@ -4066,7 +4067,8 @@ _nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU32 accessorInst,
             *pAllowedBytes = (groupCeil - groupUsed) &
                              ~(NvU64)(RM_PAGE_SIZE_2M - 1);
         }
-        if (nv_dynbar1_log_ratelimit())
+        if ((bDemand ? nv_dynbar1_log_ratelimit()
+                     : nv_dynbar1_steady_ratelimit()))
         {
             NV_PRINTF(LEVEL_ERROR,
                       "METHOD3: fair-share refused: GPU%u->GPU%u group "
@@ -4441,6 +4443,7 @@ _nvGpuOpsDynBar1MapWindow(subDeviceDesc *rmSubDevice,
     {
         NvU64 allowedBytes = 0;
         extern NvBool nv_dynbar1_log_ratelimit(void);
+        extern NvBool nv_dynbar1_steady_ratelimit(void);
 
         status = _nvGpuOpsDynBar1BudgetCheck(pRemoteGpu,
                     pMap->mappingGpuInstance,
@@ -4464,7 +4467,7 @@ _nvGpuOpsDynBar1MapWindow(subDeviceDesc *rmSubDevice,
         if ((status != NV_OK) && pMap->bDemand &&
             (allowedBytes >= RM_PAGE_SIZE_2M) && (allowedBytes < mapSize))
         {
-            if (nv_dynbar1_log_ratelimit())
+            if (nv_dynbar1_steady_ratelimit())
             {
                 NV_PRINTF(LEVEL_ERROR,
                           "DEMANDWIN: GPU%u->GPU%u hMem 0x%x window shrunk "
@@ -6997,11 +7000,23 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                 if (demoteKnob == 0)
                     goto freeGpaMemdesc;
 
-                NV_PRINTF(LEVEL_ERROR,
-                          "DYNBAR1: GPU%u->GPU%u hMem 0x%x alloc 0x%llx under cap but aperture full - demoted to demand tier (v5)\n",
-                          gpuGetInstance(pMappingGpu),
-                          gpuGetInstance(pAdjustedMemDesc->pGpu),
-                          hMemory, dynamicAllocSize);
+                // M10.2: this pair is the steady overflow route (every
+                // eager map past a filled share prints it, a full model
+                // load prints 150+); it used to be unconditional.  Own
+                // small budget, shared with its fair-share-refusal
+                // partner so a burst prints a clean pair prefix.
+                {
+                    extern NvBool nv_dynbar1_steady_ratelimit(void);
+
+                    if (nv_dynbar1_steady_ratelimit())
+                    {
+                        NV_PRINTF(LEVEL_ERROR,
+                                  "DYNBAR1: GPU%u->GPU%u hMem 0x%x alloc 0x%llx under cap but aperture full - demoted to demand tier (v5)\n",
+                                  gpuGetInstance(pMappingGpu),
+                                  gpuGetInstance(pAdjustedMemDesc->pGpu),
+                                  hMemory, dynamicAllocSize);
+                    }
+                }
 
                 status = _nvGpuOpsDynBar1DemandGet(
                              vaSpace->device->rmSubDevice, pMappingGpu,
