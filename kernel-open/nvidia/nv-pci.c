@@ -47,6 +47,7 @@
 #include <linux/iommu.h>
 #include <linux/kthread.h>
 #include <linux/sort.h>
+#include <linux/pm_runtime.h>
 
 #if defined(NV_SEQ_READ_ITER_PRESENT)
 #include <linux/seq_file.h>
@@ -812,7 +813,10 @@ resize:
 #define NV_MAX_REBAR_PLAN    16
 #define NV_MAX_REBAR_BRIDGES 16
 #define NV_REBAR_MAX_OCC     256
-#define NV_REBAR_MAX_CHAIN   8
+/* 32, not 8: the M7 planner exclude set carries the whole cascade
+ * (root port + every switch bridge + every planned endpoint); legacy
+ * chain users are unaffected (their chains are ≤ 5 deep). */
+#define NV_REBAR_MAX_CHAIN   32
 #define NV_REBAR_MB          SZ_1M
 
 #ifndef NV_GPU_BAR0
@@ -947,6 +951,78 @@ static void nv_rebar_wake(struct pci_dev *dev)
     }
 }
 
+/*
+ * M7.3: runtime-PM hold for the plan's chains.  An unbound (or
+ * runtime-suspended) endpoint lets the pcieport driver runtime-suspend
+ * the switch DSPs feeding it: the links go lane-off long before the
+ * pass looks at them, and the boot that plans against those dead
+ * links burns the full branch-link settle timeout and then places
+ * BARs against a dead fabric (M7.3-v1 native boot: settled (0/2 up),
+ * survived only on the rescan-retrain backstop).  Take a PM usage
+ * reference on every planned endpoint and its ancestor chain up to
+ * the root ports at pass entry: the kernel itself keeps its own links
+ * awake for the whole pass - no userland power/control poke is
+ * load-bearing anymore.  Devices the pass later removes simply die
+ * with the reference (their re-added replacements are covered by the
+ * pass's own wake sites and the rescan loop).  A failed get is not a
+ * refusal: the link veto inside branch-grow judges the fabric itself.
+ */
+struct nv_rebar_pm_ref {
+    struct pci_dev *dev;
+    bool held;
+};
+
+static void nv_rebar_pm_hold(struct nv_rebar_plan *plan, int nplan,
+                             struct nv_rebar_pm_ref *refs, int cap, int *nrefs)
+{
+    int i;
+
+    *nrefs = 0;
+    for (i = 0; i < nplan; i++) {
+        struct pci_dev *up;
+
+        for (up = plan[i].dev; up != NULL;
+             up = (up->bus != NULL) ? up->bus->self : NULL) {
+            int j;
+            int rc;
+
+            for (j = 0; j < *nrefs; j++) {
+                if (refs[j].dev == up)
+                    break;
+            }
+            if (j < *nrefs)
+                continue;   /* shared ancestor: already held */
+            if (*nrefs == cap) {
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: pm hold: chain wider than %d devices, remainder unheld.\n",
+                    cap);
+                break;
+            }
+            rc = pm_runtime_get_sync(&up->dev);
+            refs[*nrefs].dev = pci_dev_get(up);
+            refs[*nrefs].held = (rc >= 0);
+            (*nrefs)++;
+            if ((rc < 0) && (rc != -EACCES))
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: pm hold: %s get_sync failed (%d); link veto will judge.\n",
+                    pci_name(up), rc);
+            if (up->bus == NULL)
+                break;      /* root bus: chain complete */
+        }
+    }
+}
+
+static void nv_rebar_pm_release(struct nv_rebar_pm_ref *refs, int nrefs)
+{
+    int i;
+
+    for (i = 0; i < nrefs; i++) {
+        if (refs[i].held)
+            pm_runtime_put_sync(&refs[i].dev->dev);
+        pci_dev_put(refs[i].dev);
+    }
+}
+
 //
 // Program the ReBAR capability entry for BAR1 to the requested size.  Uses
 // the spec entry layout (ctrl dword at pos+8+8*i, supported-sizes bitmap at
@@ -1075,102 +1151,22 @@ static bool nv_rebar_device_allowed(struct pci_dev *d)
  */
 
 /*
- * Re-spawn guard: this kernel has no per-class scan blacklist, so the
- * snatches are simply repeated after every rescan the pass performs
- * (see nv_rebar_snatch_all call sites).  The staged flow always removes
- * bound devices along with the bridges before any window moves, and
- * window extensions keep coverage (limit-first writes), so a bound
- * audio function can only exist while its MMIO is covered - the
- * dead-poll storm becomes impossible by construction.
+ * Audio discipline (M7.3 trim): the ONLY audio mechanism is the scan-time
+ * stamp below (nv_rebar_scan_block_audio) plus the stamp's leaf table:
+ * every multimedia function that appears under a target GPU's leaf bridge
+ * during this pass gets driver_override set to a name no driver matches,
+ * so nothing can ever probe it - the half-dead azx codec poll that once
+ * hard-lockup'ed this box cannot start, by construction.  The explicit
+ * evict-and-remove snatcher this comment used to introduce was retired
+ * with the double-load boot era: with the driver loading exactly once
+ * (armed options from the module's first load), the pass runs at the
+ * FIRST coldplug, before snd_hda_intel ever reaches these functions; a
+ * function that coldplug raced into a bound state is torn down by the
+ * kernel's own implicit child teardown when its DSP leaves the tree
+ * (the normal hot-unplug path, with MMIO still covered).  If a future
+ * boot log shows snd_hda binding a target GPU's audio at pass time,
+ * add a stamp sweep for pre-existing functions - not the unbind dance.
  */
-/*
- * The staged rescan re-creates the GPU audio functions (05:00.1 & co)
- * and Linux auto-binds snd_hda_intel to them immediately.  Window repair
- * then moves or blanks the MMIO under their still-probing codecs: azx
- * codec-probe workqueues busy-poll dead MMIO (0xffffffff completions),
- * and a locked-up azx hard-lockups the CPU it runs on.  A previous pass
- * died exactly this way.  So after every rescan, before any window is
- * touched, strip the audio functions of every target GPU: unbind (the
- * probe may still be in flight, hence the retry loop) and remove, and
- * blacklist their class so re-scans in this pass cannot respawn them.
- * The stock boot config never runs this code and keeps audio as usual.
- */
-static bool nv_nvidia_audio_unbind(struct pci_dev *audio)
-{
-    int attempt;
-
-    for (attempt = 0; attempt < 60; attempt++) {
-        if (!audio->dev.driver)
-            return true;
-        /* A failed trylock means azx probe holds the device lock
-         * right now; wait it out instead of racing its codec poll.
-         * device_release_driver() takes the lock itself, so we only
-         * use it as a busy-detector here. */
-        if (!device_trylock(&audio->dev)) {
-            msleep(100);
-            continue;
-        }
-        device_unlock(&audio->dev);
-        /* With the config semaphore held too, azx's own config
-         * accesses cannot interleave with our later BAR blanking. */
-        pci_cfg_access_lock(audio);
-        device_release_driver(&audio->dev);
-        pci_cfg_access_unlock(audio);
-        msleep(50);
-    }
-    if (audio->dev.driver)
-        pr_err("NVRM: resize: audio %s refuses to detach (wedged driver?)\n",
-            pci_name(audio));
-    return audio->dev.driver == NULL;
-}
-
-/* rescan_lock_held: the plain removal helper, not the _locked variant,
- * when the caller already owns pci_lock_rescan_remove() - that mutex is
- * non-recursive and self-deadlocks insmod (cost one armed attempt). */
-static bool nv_rebar_snatch_audio(struct pci_dev *gpu, bool rescan_lock_held)
-{
-    struct pci_dev *audio = NULL;
-    bool failed = false;
-
-    if (gpu->bus->self == NULL)
-        return true;
-
-    while ((audio = pci_get_device(PCI_ANY_ID, PCI_ANY_ID, audio))) {
-        /* same leaf bridge = same physical GPU slot */
-        if ((audio->class >> 16) != PCI_BASE_CLASS_MULTIMEDIA ||
-            audio->bus->self != gpu->bus->self)
-            continue;
-
-        if (!nv_nvidia_audio_unbind(audio))
-            failed = true;
-        else if (rescan_lock_held)
-            pci_stop_and_remove_bus_device(audio);
-        else
-            pci_stop_and_remove_bus_device_locked(audio);
-        pr_info("NVRM: resize: snatched GPU audio %s off its driver\n",
-            pci_name(audio));
-    }
-    return !failed;
-}
-
-// Snatch audio for every planned GPU, by BDF (stale plan pointers are
-// freed devices after a rescan; the tree copies are the safe ones).
-static void nv_rebar_snatch_all(struct nv_rebar_plan *plan, int nplan,
-                                bool rescan_lock_held)
-{
-    int i;
-
-    for (i = 0; i < nplan; i++) {
-        struct pci_dev *gpu = pci_get_domain_bus_and_slot(plan[i].domain,
-                                                          plan[i].bus,
-                                                          plan[i].devfn);
-
-        if (gpu == NULL)
-            continue;
-        nv_rebar_snatch_audio(gpu, rescan_lock_held);
-        pci_dev_put(gpu);
-    }
-}
 
 /*
  * Scan-time bind block.  An azx codec probe that meets half-dead GPU
@@ -1442,6 +1438,28 @@ module_param(nv_rebar_deferred_repack, bool, 0444);
  */
 static unsigned int nv_rebar_pure_grow_mb;
 module_param(nv_rebar_pure_grow_mb, uint, 0444);
+
+/*
+ * M7 dry-run global planner: with 1, the pre-bind pass computes the
+ * one-shot cascade layout the packer WOULD program for this manifest
+ * on the tree as found, prints every bridge window and endpoint slot
+ * plus a fits/refuse verdict, and returns without writing a single
+ * register (see nv_rebar_planner_show).
+ */
+static bool nv_rebar_planner_dryrun;
+module_param(nv_rebar_planner_dryrun, bool, 0444);
+
+/*
+ * M7.2 planner gate: the verdict becomes authority.  On REFUSE (or any
+ * tree the planner cannot model - fail-closed covers uncertainty too)
+ * the pre-bind pass aborts BEFORE its first mutation: GPUs stay at
+ * entry geometry, the module still loads normally, and the arm script
+ * or userland attest fails loudly downstream.  An armed pass should
+ * never start surgery the one-shot planner already knows cannot fit.
+ * Default on; =0 demotes the planner back to pure print (M7.1).
+ */
+static bool nv_rebar_planner_gate = true;
+module_param(nv_rebar_planner_gate, bool, 0444);
 
 static bool nv_rebar_churn_used(unsigned int domain, u8 bus, u8 devfn)
 {
@@ -3220,6 +3238,147 @@ static int nv_rebar_pack_walk(struct pci_bus *bus, bool pref, u64 *cur,
     return 0;
 }
 
+/*
+ * M7 dry-run global planner.  Today's branch paths answer "can THIS
+ * branch grow HERE" with local candidate walks, and a tainted entry
+ * tree (stale kernel-placed anchors, BIOS-misplaced endpoints) can
+ * deadlock them on the coverage rule: a live 8G BAR left at its old
+ * home makes every window that would uncover it illegal.  The repack
+ * paths already solved that with the right distinction - everything
+ * this plan owns is excluded from occupancy (chain windows per the
+ * boot-5 law, pool filter per the boot-17 law) because we remove and
+ * re-place those ourselves; only FOREIGN resources are competition.
+ * This function applies that same distinction to the WHOLE cascade at
+ * once, before any decision, using the existing packer: one pass
+ * computes every bridge window and (derived) every endpoint slot for
+ * the full manifest, prints a fits/refuse verdict, and commits nothing.
+ * Returns 0 on FITS, negative on REFUSE/unmodelled; with
+ * nv_rebar_planner_gate=1 that verdict aborts the pass at the call
+ * site before any mutation.  nv_rebar_planner_dryrun=1 additionally
+ * makes the pre-bind pass stop right after this print, inertly.
+ */
+static int nv_rebar_planner_show(struct nv_rebar_plan *plan, int nplan)
+{
+    struct nv_rebar_pack_ent ents[NV_REBAR_MAX_ENTS];
+    struct pci_dev *rp = NULL;
+    struct resource *hap, *rootw = NULL;
+    u64 cur, lo = ~0ull, top = 0;
+    int nent = 0, i, k, wi, ret;
+    bool unplanned = false;
+
+    /* Exclude set = every planned endpoint (its stale anchors are
+     * ours to move) + every bridge from each endpoint up to and
+     * including the bus-0 root port.  Single root port assumed: a
+     * plan spread across two RP chains is refused as unmodelled. */
+    g_nv_rebar_nexcl = 0;
+    for (i = 0; i < nplan; i++) {
+        struct pci_dev *br;
+
+        if (g_nv_rebar_nexcl < NV_REBAR_MAX_CHAIN)
+            g_nv_rebar_occ_excl[g_nv_rebar_nexcl++] = plan[i].dev;
+        for (br = pci_upstream_bridge(plan[i].dev); br != NULL;
+             br = pci_upstream_bridge(br)) {
+            bool dup = false;
+
+            for (k = 0; k < g_nv_rebar_nexcl; k++)
+                if (g_nv_rebar_occ_excl[k] == br)
+                    dup = true;
+            if (dup || g_nv_rebar_nexcl >= NV_REBAR_MAX_CHAIN)
+                continue;
+            g_nv_rebar_occ_excl[g_nv_rebar_nexcl++] = br;
+            if (br->bus->parent == NULL) {
+                if ((rp != NULL) && (rp != br)) {
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: planner: plan spans %s and %s on two root ports - not modelled.\n",
+                        pci_name(rp), pci_name(br));
+                    g_nv_rebar_nexcl = 0;
+                    return -1;
+                }
+                rp = br;
+            }
+        }
+    }
+    if ((rp == NULL) || (rp->subordinate == NULL)) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: planner: no root port found for plan.\n");
+        g_nv_rebar_nexcl = 0;
+        return -2;
+    }
+
+    wi = nv_rebar_win_idx(rp, true);
+    if (wi >= 0)
+        rootw = &rp->resource[wi];
+    hap = nv_rebar_host_aperture(rp, true, rootw);
+    if ((hap == NULL) || (resource_size(hap) == 0)) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: planner: no host aperture above %s.\n",
+            pci_name(rp));
+        g_nv_rebar_nexcl = 0;
+        return -3;
+    }
+
+    nv_rebar_pool_lo = (resource_size(rootw) != 0) ? (u64)rootw->start
+                                                   : (u64)hap->start;
+    nv_rebar_pool_hi = (resource_size(rootw) != 0) ? (u64)rootw->end
+                                                   : (u64)hap->end;
+    nv_rebar_pool_active = true;
+    nv_rebar_collect_occupied(pci_domain_nr(rp->bus));
+
+    cur = (u64)hap->start;
+    ret = nv_rebar_pack_walk(rp->subordinate, true, &cur, (u64)hap->end,
+                             plan, nplan, 0, ents, &nent, &lo);
+    nv_rebar_pool_active = false;
+
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: planner: DRY-RUN aperture [%llx-%llx] poolfilter [%llx-%llx] occ %d excl %d nent %d -> %s\n",
+        (u64)hap->start, (u64)hap->end, nv_rebar_pool_lo, nv_rebar_pool_hi,
+        g_nv_rebar_nocc, g_nv_rebar_nexcl, nent,
+        (ret == 0) ? "FITS" : "REFUSE");
+    g_nv_rebar_nexcl = 0;
+    for (i = 0; i < nent; i++) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: planner:   win %s res%d [%llx-%llx] %lluM\n",
+            pci_name(ents[i].dev), ents[i].idx, ents[i].s, ents[i].e,
+            (ents[i].e - ents[i].s + 1) >> 20);
+        if (ents[i].e > top)
+            top = ents[i].e;
+    }
+    for (i = 0; i < nplan; i++) {
+        struct pci_dev *leaf = plan[i].dev->bus->self;
+        u64 want = pci_rebar_size_to_bytes(plan[i].size_exp);
+        u64 slot = 0;
+
+        for (k = 0; k < nent; k++) {
+            if ((leaf != NULL) && (ents[k].dev == leaf))
+                slot = ALIGN(ents[k].s, want);
+        }
+        if (slot == 0)
+            unplanned = true;
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: planner:   gpu %s BAR1 target %lluM -> slot %llx%s\n",
+            pci_name(plan[i].dev), want >> 20, slot,
+            (slot == 0) ? " (NOT PLANNED - subtree skipped)" : "");
+    }
+    if (ret != 0)
+        return ret;
+    if (nent == 0) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: planner: plan EMPTY despite %d target(s) - a real pass must refuse this tree.\n",
+            nplan);
+        return -4;
+    }
+    if (unplanned) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: planner: a target endpoint has no slot in a pack that claims to fit - refusing.\n");
+        return -5;
+    }
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: planner: extent [%llx-%llx] used %lluM of %lluM aperture, margin %lluM.\n",
+        lo, top, (top - lo + 1) >> 20,
+        (u64)resource_size(hap) >> 20, ((u64)hap->end - top) >> 20);
+    return 0;
+}
+
 /* Record the side's current window ranges before they are cleared, so
  * a failed commit can put every bridge back exactly as found. */
 static void nv_rebar_snapshot_side(struct pci_bus *bus, bool pref,
@@ -4931,7 +5090,6 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
                         fresh[i] = pci_get_domain_bus_and_slot(
                                         plan[i].domain, plan[i].bus,
                                         plan[i].devfn);
-                        nv_rebar_snatch_all(plan, nplan, true);
                         if (fresh[i] == NULL) {
                             if (root_ref)
                                 pci_dev_put(root);
@@ -4998,9 +5156,6 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
 
             if (nv_rebar_repair_one(fresh[i], &ep) == 0 && !repacked) {
                 nv_rebar_replace_endpoint(fresh[i]);
-                /* that rescan re-created the audio functions;
-                 * we still hold pci_lock_rescan_remove() here */
-                nv_rebar_snatch_audio(fresh[i], true);
             }
 
             pci_dev_put(fresh[i]);
@@ -5172,10 +5327,12 @@ out:
  * ctrls have been restored, to return the whole tree to the previous
  * known-good geometry.  Caller must not hold pci_lock_rescan_remove().
  */
-/* Plan snapshot for the snatch calls inside the staged sequence (the
- * caller sets it right before invoking; never used after it returns). */
+/* Plan snapshot for the staged sequence below (whose placement polling
+ * reads it): the caller sets it right before invoking; never used after
+ * it returns.  (Historical name: it fed the retired audio snatcher,
+ * which also needed the plan count.)
+ */
 static struct nv_rebar_plan *g_nv_rebar_snatch_plan;
-static int g_nv_rebar_snatch_nplan;
 
 /*
  * Tear the GPU subtree down for a staged rescan: every display/audio
@@ -5360,10 +5517,6 @@ static void nv_rebar_staged_rescan(unsigned int domain, int nplan)
     }
     pci_unlock_rescan_remove();
     msleep(2000);
-
-    /* The rescan re-created GPU audio functions; strip them before
-     * any window repair touches this tree. */
-    nv_rebar_snatch_all(g_nv_rebar_snatch_plan, g_nv_rebar_snatch_nplan, false);
 }
 
 /*
@@ -5632,11 +5785,8 @@ static void nv_rebar_branch_place(struct nv_rebar_plan *plan, int nplan,
     }
 
     if (ret == 0) {
-        for (i = 0; i < nq; i++) {
-            nv_rebar_snatch_audio(qs[i], true);
+        for (i = 0; i < nq; i++)
             nv_rebar_replace_endpoint(qs[i]);
-            nv_rebar_snatch_audio(qs[i], true);
-        }
     }
     for (i = 0; i < nq; i++)
         pci_dev_put(qs[i]);
@@ -5820,9 +5970,11 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
             rp = rp_i;
             head = head_i;
         } else if (rp_i != rp || head_i != head) {
+            // dsps[0] is not populated yet if the first plan was deferred.
+            // The plan devices are always valid for this diagnostic.
             nv_printf(NV_DBG_ERRORS,
                 "NVRM: rebar: branch-grow declined: plans span different chains (%s vs %s).\n",
-                pci_name(dsps[0]), pci_name(dsp_i));
+                pci_name(plan[0].dev), pci_name(plan[i].dev));
             return false;
         }
         if (plan[i].size_exp != plan[0].size_exp) {
@@ -6099,9 +6251,40 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
 
     pci_lock_rescan_remove();
 
-    /* remember devfns for the raw-config link poll (the pci_devs die) */
+    /*
+     * M7.3 reorder (boot 2026-12-29 01:04 lesson): the hard link verdict
+     * does NOT belong here.  On this fabric the links are always down at
+     * pass entry - the driver detach that precedes this load (script
+     * rmmod, or the runtime-PM latch after coldplug) drops them, the
+     * entry devices are D3cold-latched, and NEITHER a pm-runtime wake
+     * NOR a LinkControl retrain kick revives them (live experiment:
+     * RetrainLink set on a dead-but-powered DSP, LnkSta unchanged for
+     * 20 s).  The ONLY proven recovery is the re-init this very function
+     * performs - remove-DSP + rescan retrained the branch on every
+     * heroick boot ever certified.  A refusal before the storm therefore
+     * refuses CERTIFIED-SUCCESSFUL boots into honest 4x64M degradation.
+     * The judgment moves to after the wave's first re-init cycle (see
+     * the rescan loop); here we only record the entry state - the audit
+     * line the whole M7 arc was built for.  (The 30 s cap doubles as the
+     * minimum seam spacing: nv-rebar's own law that two link-generation
+     * events of one load must not arrive <~130 s apart, boot-16.)
+     */
     for (i = 0; i < ndsp; i++)
         dsp_devfn[i] = dsps[i]->devfn;
+    nv_rebar_wait_branch_links(dsps[0]->bus, dsp_devfn, ndsp, 30000);
+    {
+        int up = 0;
+
+        for (i = 0; i < ndsp; i++) {
+            u16 sta = nv_rebar_raw_lnksta(dsps[0]->bus, dsp_devfn[i]);
+
+            if (sta && (sta & PCI_EXP_LNKSTA_DLLLA))
+                up++;
+        }
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: branch-grow: %d/%d branch links up at entry (audit; verdict after first re-init cycle).\n",
+            up, ndsp);
+    }
 
     /* The wave IS the one link generation for every endpoint under a
      * removed branch (boot-17 law): spend their budget now so no
@@ -6142,10 +6325,14 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
      * sized from the demand VISIBLE at the re-add moment (the manual
      * law).  The manual procedure waited 3 min for exactly this; poll
      * the real link state instead (capped at the old fixed wait - the
-     * stage loop below is the backstop). */
+     * stage loop below is the backstop).  M7.3: briefly deleted on the
+     * theory it was information-free - RESTORED verbatim: this is
+     * certified wave timing (removal -> settle -> first scan) and
+     * timing experiments do not ride on production boots. */
     nv_rebar_wait_branch_links(head->subordinate, dsp_devfn, ndsp, 150000);
 
     bool placed = false;
+    bool any_placed = false;
     for (stage = 0; stage < 3; stage++) {
         bool returned_unplaced = false;
         bool placed_ok = false;
@@ -6172,6 +6359,37 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
                 pci_dev_put(p);
             }
             if (!all_here) {
+                /*
+                 * M7.3 verdict point: the subtree did not come back from
+                 * this re-init cycle.  If the branch links are ALSO
+                 * proven down right now (raw LnkSta on the saved DSP
+                 * devfns: down while removed OR config-gone both count
+                 * as not-up), the re-init itself failed to retrain -
+                 * the ONE condition the heroick path never recovers
+                 * (dozens of boots: a retrained branch always returns
+                 * its endpoints).  Fail closed NOW instead of burning
+                 * 160-attempt x 3-stage doomed rescans: fall into the
+                 * standard not-placed tail (ctrls restored, plans
+                 * demoted, bounded old-size re-enumeration).  If any
+                 * link is up, the old patience applies verbatim.
+                 */
+                if (attempt == 1 && !any_placed) {
+                    int up = 0, j;
+
+                    for (j = 0; j < ndsp; j++) {
+                        u16 sta = nv_rebar_raw_lnksta(head->subordinate,
+                                                      dsp_devfn[j]);
+
+                        if (sta && (sta & PCI_EXP_LNKSTA_DLLLA))
+                            up++;
+                    }
+                    if (up == 0) {
+                        nv_printf(NV_DBG_ERRORS,
+                            "NVRM: resize: branch re-init left 0/%d links up and subtree absent - dead fabric: refusing fast (fail closed; old-size restore follows).\n",
+                            ndsp);
+                        break;
+                    }
+                }
                 nv_printf(NV_DBG_ERRORS,
                     "NVRM: resize: branch rescan %d: GPUs not back yet%s\n",
                     attempt, attempt < 160 ? " - retrying" : " - giving up");
@@ -6183,6 +6401,7 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
                     "NVRM: resize: branch GPU %s (+%d planned) placed at attempt %d\n",
                     pci_name(plan->dev), nplan - 1, attempt);
                 placed_ok = true;
+                any_placed = true;
                 break;
             }
             nv_printf(NV_DBG_ERRORS,
@@ -6269,10 +6488,6 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
 
     pci_unlock_rescan_remove();
     msleep(2000);
-
-    /* Same tail as the staged pass: strip re-created audio functions
-     * before any window repair reads this tree. */
-    nv_rebar_snatch_all(plan, nplan, false);
     return true;
 }
 
@@ -6450,10 +6665,14 @@ static void nv_rebar_links_heal(struct nv_rebar_plan *plan, int nplan)
 static void nv_resize_bars_before_bind(void)
 {
     static struct nv_rebar_plan plan[NV_MAX_REBAR_PLAN];
+    static struct nv_rebar_pm_ref pm_refs[NV_MAX_REBAR_PLAN *
+                                          NV_REBAR_MAX_CHAIN];
+    int nrefs = 0;
     struct pci_dev *dev = NULL;
     unsigned int domain;
     int nplan = 0;
     int i, j;
+    int pverdict;
     bool abort = false;
     bool any_program = false;
 
@@ -6651,13 +6870,57 @@ static void nv_resize_bars_before_bind(void)
     }
 
     /*
+     * M7: compute the one-shot global layout from the tree exactly as
+     * found.  Always printed (cheap, and every armed boot gains an
+     * audit line diffable against the geometry it produced); with
+     * nv_rebar_planner_dryrun=1 the pass STOPS here - before the
+     * audio notifier, before any ctrl write - so a manifest/topology
+     * question can be answered on a live tree without risk.
+     *
+     * M7.2: with nv_rebar_planner_gate=1 (default) the verdict binds.
+     * A REFUSE here means the packer cannot fit this manifest on this
+     * tree even with every plan-owned resource freed for movement -
+     * no sequential path can do better - so the pass ends exactly as
+     * the dry-run does, before the notifier and before its first
+     * write.  The module still loads; devices keep entry geometry;
+     * downstream attestation is what raises the alarm.
+     */
+    pverdict = nv_rebar_planner_show(plan, nplan);
+    if (nv_rebar_planner_dryrun) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: planner dry-run: pass ended inertly, nothing touched.\n");
+        nv_rebar_plan_cleanup(plan, nplan);
+        return;
+    }
+    if (nv_rebar_planner_gate && (pverdict != 0)) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: planner gate: REFUSED (verdict %d) - pass aborted before any mutation, GPUs stay at entry geometry.\n",
+            pverdict);
+        nv_rebar_plan_cleanup(plan, nplan);
+        return;
+    }
+
+    /*
+     * M7.3: hold the whole plan chain awake (endpoints + ancestors)
+     * before anything is touched.  With runtime-PM in charge and the
+     * GPUs still unbound, the pcieport driver suspends the switch
+     * DSPs while we plan: the branch links go lane-off and every
+     * later link-state judgment is made against a fabric the kernel
+     * itself put to sleep (M7.3-v1: settled (0/2 up) on every recent
+     * boot).  Released at each pass exit below.
+     */
+    nv_rebar_pm_hold(plan, nplan, pm_refs, ARRAY_SIZE(pm_refs), &nrefs);
+
+    /*
      * Nothing may hold a driver on the GPUs' MMIO for the rest of this
-     * pass: rescans re-create the audio functions, snd_hda auto-binds
-     * (async), and window moves would blind its codec polls - a dead
-     * azx poll held a lock and hard-lockup'ed this box once.  Strip
-     * them now and keep rescans from respawning them (class blacklist);
-     * the mask and the audio devices come back after the pass, the
-     * next rescan (or reboot) restores sound.
+     * pass: rescans re-create the audio functions, snd_hda would bind
+     * them (async), and window moves would blind its codec polls - a
+     * dead azx poll held a lock and hard-lockup'ed this box once.  The
+     * notifier stamped below bans every multimedia function under our
+     * leaf bridges at device_add (driver_override matches no driver),
+     * so nothing can bind for the rest of the pass; functions already
+     * bound at pass entry (only possible if coldplug beat the driver's
+     * own load) leave with their DSP via the kernel's child teardown.
      */
     g_nv_rebar_nleaf = 0;
     for (i = 0; (i < nplan) && (g_nv_rebar_nleaf < NV_MAX_REBAR_PLAN); i++) {
@@ -6673,8 +6936,6 @@ static void nv_resize_bars_before_bind(void)
     }
     bus_register_notifier(&pci_bus_type, &nv_rebar_audio_nb);
 
-    nv_rebar_snatch_all(plan, nplan, false);
-
     /*
      * Root-bus surgery is only justified when a ReBAR ctrl must move:
      * the device has to re-report its new size somewhere to be placed.
@@ -6688,8 +6949,8 @@ static void nv_resize_bars_before_bind(void)
             "NVRM: BAR1 geometry repair only (no ReBAR "
             "reprogramming needed).\n");
         nv_rebar_verify_and_repair(plan, nplan, domain);
-        nv_rebar_snatch_all(plan, nplan, false);
         bus_unregister_notifier(&pci_bus_type, &nv_rebar_audio_nb);
+        nv_rebar_pm_release(pm_refs, nrefs);
         nv_rebar_plan_cleanup(plan, nplan);
         return;
     }
@@ -6877,7 +7138,6 @@ static void nv_resize_bars_before_bind(void)
 
     if (!abort && any_program) {
         g_nv_rebar_snatch_plan = plan;
-        g_nv_rebar_snatch_nplan = nplan;
         if (!nv_rebar_branch_grow(plan, nplan))
             nv_rebar_staged_rescan(domain, nplan);
     }
@@ -7002,7 +7262,6 @@ static void nv_resize_bars_before_bind(void)
                                               plan[i].saved_cmd);
                         plan[i].cmd_saved = false;
                     }
-                    nv_rebar_snatch_audio(fresh, true);
                     /*
                      * NO re-stage (boot-16 law): both deferred GPUs
                      * were lost to THIS re-stage - an SBR laid on
@@ -7208,8 +7467,6 @@ static void nv_resize_bars_before_bind(void)
         nv_rebar_wake(plan[i].dev);
     msleep(150);
 
-    nv_rebar_snatch_all(plan, nplan, false);
-
     /*
      * FINAL AUTHORITY (arm47b/#47c post-mortem).  The kernel finishes
      * re-attaching the bridge chain ASYNCHRONOUSLY: the last bridge
@@ -7297,6 +7554,7 @@ static void nv_resize_bars_before_bind(void)
     }
 
     bus_unregister_notifier(&pci_bus_type, &nv_rebar_audio_nb);
+    nv_rebar_pm_release(pm_refs, nrefs);
     nv_rebar_plan_cleanup(plan, nplan);
 }
 
