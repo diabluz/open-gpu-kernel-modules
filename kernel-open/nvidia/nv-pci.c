@@ -5941,6 +5941,7 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
     int ndsp = 0;
     struct pci_dev *dev;
     u64 target, need;
+    u64 hard_floor = 0;
     int i, stage, attempt;
 
     memset(dsps, 0, sizeof(dsps));
@@ -6187,6 +6188,15 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
          * small BARs cost their true bytes, plus one target of slack.
          */
         need = (u64)(slots + nplan * 2 + 1) * target + small_need + SZ_128M;
+        /*
+         * 1x-density floor (M10): what the wave provably needs when the
+         * kernel's re-add packs BARs target-aligned and adjacent
+         * (this box, 2026-12-29 18:48 wave: 05@4200000000-43ffffffff
+         * + 08@4400000000-45ffffffff, no padding).  The 2*target model
+         * above is boot-6 lore; this floor is what a clamp may never
+         * undershoot.
+         */
+        hard_floor = (u64)(slots + nplan) * target + small_need + SZ_128M;
     }
 
     /*
@@ -6309,16 +6319,68 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
      * else real) or candidate selection scans stale/empty data. */
     nv_rebar_collect_occupied(pci_domain_nr(head->bus));
 
-    if (nv_rebar_repair_side(head, true, need, SZ_1M) != 0) {
-        /* The chain cannot host the target: put the ctrl back NOW
-         * (the device then sizes itself to the old footprint and
-         * re-places into the untouched layout on the rescan below);
-         * the verify pass finds it at old geometry and reverts
-         * cleanly.  head stays valid: it is never removed here. */
-        nv_printf(NV_DBG_ERRORS,
-            "NVRM: rebar: branch-grow: chain cannot host %lldM - ctrl restored, branch returns at its old size.\n",
-            target >> 20);
-        nv_rebar_plans_restore_demote(plan, nplan);
+    {
+        int ret = nv_rebar_repair_side(head, true, need, SZ_1M);
+
+        if (ret != 0 && hard_floor != 0 && hard_floor < need) {
+            /*
+             * M10 honest-envelope overshoot clamp.  The 2*target-block
+             * demand model asks (slots + 2n + 1)*target; at 16G/4 GPUs
+             * that is 144.3 GiB while this host's 256G aperture simply
+             * cannot present one contiguous span that big to a single
+             * chain (root complex pins a 1 GiB iGPU BAR + LPSS at its
+             * head and parks iGPU-BAR/xHCI/MEI/audio at
+             * 601e000000-601f11cfff, leaving ~128.1 GiB below /
+             * ~127.1 GiB above; boot 2026-12-29 18:36 "no placeable
+             * 2414200000-byte gap" occ 39).  A too-big ASK converts a
+             * placeable geometry into a guaranteed refusal.  Bisect
+             * the largest span the fresh (post-removal) occupancy
+             * really can offer, re-ask for that, but never below the
+             * 1x-density floor - and if even the clamped ask will not
+             * repair, the ctrl-restore bail below stands exactly as
+             * before.  A failed repair_side is side-effect-free (the
+             * gap-loop precedes every register write), so the probe
+             * call costs nothing.
+             */
+            struct resource *hap =
+                nv_rebar_host_aperture(head, true, NULL);
+            u64 lo = hard_floor, hi = need - SZ_1M, best = 0;
+
+            while (hap != NULL && lo <= hi) {
+                u64 mid = (lo + ((hi - lo) / 2)) & ~(u64)(SZ_1M - 1);
+
+                if (mid < hard_floor)
+                    break;
+                if (nv_rebar_find_gap(hap->start, hap->end, mid,
+                                      SZ_1M) != 0) {
+                    best = mid;
+                    lo = mid + SZ_1M;
+                    if (lo < mid)   /* u64 wrap */
+                        break;
+                } else {
+                    hi = mid - SZ_1M;
+                }
+            }
+            if (best != 0 && best < need) {
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: branch-grow: honest envelope %llx exceeds any placeable span - clamped ask to measured gap %llx (floor %llx).\n",
+                    need, best, hard_floor);
+                need = best;
+                ret = nv_rebar_repair_side(head, true, need, SZ_1M);
+            }
+        }
+        if (ret != 0) {
+            /* The chain cannot host the target: put the ctrl back NOW
+             * (the device then sizes itself to the old footprint and
+             * re-places into the untouched layout on the rescan
+             * below); the verify pass finds it at old geometry and
+             * reverts cleanly.  head stays valid: it is never
+             * removed here. */
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: branch-grow: chain cannot host %lldM - ctrl restored, branch returns at its old size.\n",
+                target >> 20);
+            nv_rebar_plans_restore_demote(plan, nplan);
+        }
     }
 
     /* Let the branch cascade train before the first scan: windows are
