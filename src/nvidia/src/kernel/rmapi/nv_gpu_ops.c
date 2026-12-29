@@ -239,6 +239,9 @@ typedef struct
     struct gpuDynBar1P2PMapping *pDynBar1List;
     PORT_MUTEX                  *pDynBar1Mutex;
     NvU64                        dynBar1MappedBytes;
+    // Monotonic clock stamping demand-window service for pool-steal LRU
+    // victim choice (M4.3).  Written under pDynBar1Mutex.
+    NvU64                        dynBar1Seq;
     NvBool                       bDynBar1Draining;
 } subDeviceDesc;
 
@@ -3863,6 +3866,29 @@ typedef struct gpuDynBar1P2PMapping
     NvBool              bEvictPending;
     // Slides taken since the last coverage-reuse (see DYNBAR1_SLIDE_BUDGET).
     NvU32               slidesSinceService;
+    // dynamic BAR1 P2P tier-2 M4.3 (cross-record LRU eviction).  lastServed
+    // is the dynBar1Seq stamp of this record's last windowed service (demand
+    // records only); the pool-steal victim scan picks the live-windowed
+    // (winLen != 0) demand record on the same remote GPU with the smallest
+    // lastServed.  A nominated victim is armed with bEvictPending (the SAME
+    // flag the M4 self-slide uses) and the requester remembers the pairing in
+    // evictVictim/evictStart/evictLen; the commit retry releases the victim's
+    // window and establishes the requester's in one locked step, exactly like
+    // the self-slide protocol with the role of the revoked window played by
+    // another record.  Unused for eager records.
+    NvU64               lastServed;
+    NvHandle            evictVictim;    // victim hMem, 0 = no steal pending
+    NvU64               evictStart;     // victim window echoed at refusal
+    NvU64               evictLen;
+    // Steal victim scope (M4.3 hardening): records are keyed to the accessor
+    // address space that created them (UVM dups every allocation into its
+    // single kernel client, so the VA space - not the client - is the
+    // per-process key).  A steal may only nominate a victim from the SAME
+    // address space as the requester: UVM's revoke-by-handle searches the
+    // requester's own va_space, so a foreign victim could never be proven
+    // untranslated (fail-closed latch) and would sit pinned out of the pool.
+    // Cross-process window arbitration is explicitly out of scope.
+    struct gpuAddressSpace *pOwnerVaSpace;
     NV_STATUS           teardownStatus;
     NvBool              bBar1Mapped;
     NvBool              bMemAreaValid;
@@ -3878,6 +3904,26 @@ typedef struct gpuDynBar1P2PMapping
 // teardown refuse to destroy a GPU which is still a remote window owner.
 static NvU64 g_dynBar1P2PRemoteMappedBytes[NV_MAX_DEVICES];
 static NvU32 g_dynBar1P2PRemoteWindowCount[NV_MAX_DEVICES];
+
+// M8.7 fair-share accounting: window bytes charged AGAINST one aperture
+// ([aperture][accessor]) - all windows a given accessor GPU group maps into
+// one remote GPU's BAR1.  The aperture is per-remote-GPU, so concurrent
+// accessors compete in it; but cross-accessor window STEAL is physically
+// impossible here (UVM revoke-by-handle only reaches the requesting GPU's
+// page tables), so a starved accessor could never reclaim foreign bytes:
+// measured as steer8-h/i, where a first-touch demand record died at an
+// aperture full of other accessors' windows that its steal scan was blind
+// to (72 records scanned, 55 no-window - every candidate window lived on a
+// foreign subdevice list).  A FULL aperture must therefore be impossible
+// while any live accessor group has a right to be in it: each active group
+// (rows with live bytes, plus the requester) may charge at most ceiling /
+// activeGroups, so a late or fresh group always finds its share free.
+// Intra-group recycling stays on the certified steal/slide machinery,
+// where victims are by construction visible and revocable.  Bounded
+// fail-open at group count > ceiling/maxWindow (share smaller than one
+// window): the refusal + scan diagnostic then stands, as before.
+// Mutated under the same RMAPI/GPU lock discipline as the arrays above.
+static NvU64 g_dynBar1P2PGroupMappedBytes[NV_MAX_DEVICES][NV_MAX_DEVICES];
 
 // Caller must hold rmSubDevice->pDynBar1Mutex.
 static gpuDynBar1P2PMapping *
@@ -3897,8 +3943,31 @@ _nvGpuOpsDynBar1Find(subDeviceDesc *rmSubDevice, NvHandle hDupMemory)
 // Used as a fail-fast gate before BAR1 VA allocation so an over-budget
 // window is refused with one rate-limited line here instead of driving the
 // VA allocator to probe every free aperture fragment (one log line each).
+//
+// pAllowedBytes (M10.1): on a refusal of a DEMAND window, report the real
+// 2M-aligned headroom still free for this (group, aperture) so the demand
+// establish path can SHRINK the window and serve it instead of refusing -
+// the documented "share smaller than one window" fail-open was actually a
+// context-death path (steer-J @16G 2026-12-29: first fault, ask 1152M vs
+// headroom 682M, zero live windows to steal, fail-closed -> Xid 31).
+// Eager requests never get a shrunk retry: their refusal is the v5
+// demotion signal and must stay that way.
+//
+// Tier-2 pool split (Qwen3.8 post-mortem law: the demand tier is born of
+// aperture FULLNESS, so it can never win space back from the eager tier in
+// one shared budget - service was structurally impossible and the fail-closed
+// law turned that into Xid-31 context death).  The top DYNBAR1_DEMAND_POOL_
+// SHIFT fraction of the chargeable aperture is reserved for demand windows:
+// eager whole-allocation windows may never charge into it (they demote to
+// demand records instead - the v5 path), while demand windows may use the
+// whole chargeable aperture.  The pool is a CAP on eager overcommit, not idle
+// memory: loads that never touch it are unaffected.
+#define DYNBAR1_DEMAND_POOL_SHIFT 3   // demand pool  = chargeable / 8
+
 static NV_STATUS
-_nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU64 size)
+_nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU32 accessorInst,
+                            NvU64 size, NvBool bDemand,
+                            NvU64 *pAllowedBytes)
 {
     extern unsigned int nv_dynbar1_reserve_mb;
     extern NvBool nv_dynbar1_log_ratelimit(void);
@@ -3907,9 +3976,19 @@ _nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU64 size)
     NvU64 reserve;
     NvU64 bar1Size;
     NvU64 mapped;
+    NvU64 ceiling;
+    NvU64 pool;
+    NvU64 groupUsed;
+    NvU64 groupCeil;
+    NvU32 groups = 0;
+    NvU32 i;
 
     if (remoteInst >= NV_MAX_DEVICES)
         return NV_ERR_INVALID_STATE;
+    if (accessorInst >= NV_MAX_DEVICES)
+        return NV_ERR_INVALID_STATE;
+    if (pAllowedBytes != NULL)
+        *pAllowedBytes = 0;
 
     if (reserveMb < 8)
         reserveMb = 8;
@@ -3921,9 +4000,7 @@ _nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU64 size)
 
     // Use subtraction only after proving the operands are ordered.  This
     // rejects an oversized map and overflow without wrapping the budget.
-    if ((bar1Size <= reserve) || (size == 0) ||
-        (size > bar1Size - reserve) ||
-        (mapped > (bar1Size - reserve) - size))
+    if ((bar1Size <= reserve) || (size == 0))
     {
         if (nv_dynbar1_log_ratelimit())
         {
@@ -3935,29 +4012,99 @@ _nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU64 size)
         return NV_ERR_INSUFFICIENT_RESOURCES;
     }
 
+    ceiling = bar1Size - reserve;
+    pool = bar1Size >> DYNBAR1_DEMAND_POOL_SHIFT;
+    if (pool > ceiling)
+        pool = ceiling;
+    if (!bDemand && (pool < ceiling))
+        ceiling -= pool;
+
+    // M8.7 fair share (see g_dynBar1P2PRemoteMappedBytes comment block):
+    // active groups = accessor rows with live bytes on this aperture, plus
+    // this requester if its row is still empty.  Each may hold at most its
+    // equal share of the ceiling, so a fresh accessor group can always
+    // establish without touching a foreign accessor's windows.
+    // (M10.1: computed BEFORE the aperture-total check so either refusal
+    // can report the true min(headroom) for a demand shrink-to-fit.)
+    for (i = 0; i < NV_MAX_DEVICES; i++)
+    {
+        if (g_dynBar1P2PGroupMappedBytes[i][remoteInst] != 0)
+            groups++;
+    }
+    groupUsed = g_dynBar1P2PGroupMappedBytes[accessorInst][remoteInst];
+    if (groupUsed == 0)
+        groups++;
+    groupCeil = ceiling / groups;
+
+    if ((size > ceiling) || (mapped > ceiling - size))
+    {
+        if (bDemand && (pAllowedBytes != NULL))
+        {
+            NvU64 room = (mapped < ceiling) ? (ceiling - mapped) : 0;
+            NvU64 growm = (groupUsed < groupCeil) ?
+                              (groupCeil - groupUsed) : 0;
+
+            *pAllowedBytes = ((room < growm) ? room : growm) &
+                             ~(NvU64)(RM_PAGE_SIZE_2M - 1);
+        }
+        if (nv_dynbar1_log_ratelimit())
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "METHOD3: peer window refused on GPU%u: mapped=0x%llx "
+                      "request=0x%llx BAR1=0x%llx reserve=0x%llx "
+                      "ceiling=0x%llx demand=%u\n",
+                      remoteInst, mapped, size, bar1Size, reserve,
+                      ceiling, bDemand);
+        }
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
+    if ((size > groupCeil) || (groupUsed > groupCeil - size))
+    {
+        if (bDemand && (pAllowedBytes != NULL) && (groupUsed < groupCeil))
+        {
+            *pAllowedBytes = (groupCeil - groupUsed) &
+                             ~(NvU64)(RM_PAGE_SIZE_2M - 1);
+        }
+        if (nv_dynbar1_log_ratelimit())
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "METHOD3: fair-share refused: GPU%u->GPU%u group "
+                      "mapped=0x%llx request=0x%llx share=0x%llx groups=%u "
+                      "ceiling=0x%llx demand=%u\n",
+                      accessorInst, remoteInst, groupUsed, size, groupCeil,
+                      groups, ceiling, bDemand);
+        }
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
     return NV_OK;
 }
 
 static NV_STATUS
-_nvGpuOpsDynBar1BudgetReserve(OBJGPU *pRemoteGpu, NvU64 size)
+_nvGpuOpsDynBar1BudgetReserve(OBJGPU *pRemoteGpu, NvU32 accessorInst,
+                              NvU64 size, NvBool bDemand)
 {
     NvU32 remoteInst = gpuGetInstance(pRemoteGpu);
     NvU64 mapped;
     NV_STATUS status;
 
-    status = _nvGpuOpsDynBar1BudgetCheck(pRemoteGpu, size);
+    status = _nvGpuOpsDynBar1BudgetCheck(pRemoteGpu, accessorInst, size,
+                                         bDemand, NULL);
     if (status != NV_OK)
         return status;
 
     mapped = g_dynBar1P2PRemoteMappedBytes[remoteInst];
     g_dynBar1P2PRemoteMappedBytes[remoteInst] = mapped + size;
     g_dynBar1P2PRemoteWindowCount[remoteInst]++;
+    g_dynBar1P2PGroupMappedBytes[accessorInst][remoteInst] += size;
     return NV_OK;
 }
 
 // Caller must hold the remote GPU lock and have validated the accounting.
 static void
-_nvGpuOpsDynBar1BudgetRelease(OBJGPU *pRemoteGpu, NvU64 size)
+_nvGpuOpsDynBar1BudgetRelease(OBJGPU *pRemoteGpu, NvU32 accessorInst,
+                              NvU64 size)
 {
     NvU32 remoteInst = gpuGetInstance(pRemoteGpu);
 
@@ -3980,6 +4127,27 @@ _nvGpuOpsDynBar1BudgetRelease(OBJGPU *pRemoteGpu, NvU64 size)
 
     g_dynBar1P2PRemoteMappedBytes[remoteInst] -= size;
     g_dynBar1P2PRemoteWindowCount[remoteInst]--;
+
+    // M8.7 fair-share row: derived from the same reserves, so a mismatch
+    // is a bug in this file.  Report loudly, clamp, keep the aperture
+    // counter authoritative (it always was).
+    if ((accessorInst < NV_MAX_DEVICES) &&
+        (g_dynBar1P2PGroupMappedBytes[accessorInst][remoteInst] >= size))
+    {
+        g_dynBar1P2PGroupMappedBytes[accessorInst][remoteInst] -= size;
+    }
+    else
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "METHOD3: fair-share row mismatch GPU%u->GPU%u release "
+                  "0x%llx row=0x%llx\n",
+                  accessorInst, remoteInst, size,
+                  (accessorInst < NV_MAX_DEVICES) ?
+                      g_dynBar1P2PGroupMappedBytes[accessorInst][remoteInst] :
+                      (NvU64)0);
+        if (accessorInst < NV_MAX_DEVICES)
+            g_dynBar1P2PGroupMappedBytes[accessorInst][remoteInst] = 0;
+    }
 }
 
 // True when the allocation already has a record created in demand mode.
@@ -4158,7 +4326,8 @@ _nvGpuOpsDynBar1ReleaseResources(subDeviceDesc *rmSubDevice,
     }
     if (pMap->bBudgetReserved)
     {
-        _nvGpuOpsDynBar1BudgetRelease(pRemoteGpu, pMap->budgetSize);
+        _nvGpuOpsDynBar1BudgetRelease(pRemoteGpu, pMap->mappingGpuInstance,
+                                      pMap->budgetSize);
         pMap->bBudgetReserved = NV_FALSE;
     }
     if (pMap->bAccounted)
@@ -4203,6 +4372,7 @@ _nvGpuOpsDynBar1MapWindow(subDeviceDesc *rmSubDevice,
                           NvU64 winLen,
                           NvBool bLinked)
 {
+    extern NvBool nv_dynbar1_log_ratelimit(void);
     NV_STATUS status = NV_OK;
     NV_STATUS cleanupStatus;
     OBJGPU *pRemoteGpu = pMap->pRemoteGpu;
@@ -4268,10 +4438,47 @@ _nvGpuOpsDynBar1MapWindow(subDeviceDesc *rmSubDevice,
     // exact rounded vaSize is still charged after the map below.  Requires
     // the remote GPU lock, which the check above just enforced.
     //
-    status = _nvGpuOpsDynBar1BudgetCheck(pRemoteGpu,
-                (mapSize + (RM_PAGE_SIZE_2M - 1)) & ~(NvU64)(RM_PAGE_SIZE_2M - 1));
-    if (status != NV_OK)
-        return status;
+    {
+        NvU64 allowedBytes = 0;
+        extern NvBool nv_dynbar1_log_ratelimit(void);
+
+        status = _nvGpuOpsDynBar1BudgetCheck(pRemoteGpu,
+                    pMap->mappingGpuInstance,
+                    (mapSize + (RM_PAGE_SIZE_2M - 1)) & ~(NvU64)(RM_PAGE_SIZE_2M - 1),
+                    pMap->bDemand, &allowedBytes);
+
+        // M10.1 demand shrink-to-fit law: a demand window refused by OTHER
+        // tiers' bytes (fair-share or aperture-total) takes the real free
+        // headroom instead of refusing, provided it still covers the
+        // 2 MB-aligned fault chunk at this offset (allowedBytes >= 2M).
+        // Refusing was not neutral here: the first fault at an
+        // eager-saturated aperture has no live demand window to steal, so
+        // the "share smaller than one window" fail-open ended in
+        // demand-closed + Xid 31 context death (steer-J @16G,
+        // 2026-12-29 19:20: ask 0x48000000 vs headroom 0x2A000000).
+        // Shrinking keeps service inside the requesting group's own
+        // slice - no foreign bytes, no new steal paths, commit byte law
+        // untouched.  Eager windows never shrink (their refusal is the
+        // v5 demotion signal); allowedBytes < 2M still refuses and the
+        // established steal/latch machinery below runs unchanged.
+        if ((status != NV_OK) && pMap->bDemand &&
+            (allowedBytes >= RM_PAGE_SIZE_2M) && (allowedBytes < mapSize))
+        {
+            if (nv_dynbar1_log_ratelimit())
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                          "DEMANDWIN: GPU%u->GPU%u hMem 0x%x window shrunk "
+                          "to headroom 0x%llx (asked 0x%llx)\n",
+                          pMap->mappingGpuInstance, remoteInst,
+                          pMap->hDupMemory, allowedBytes, mapSize);
+            }
+            mapSize = allowedBytes;   // BudgetCheck aligned it down to 2M
+            status = NV_OK;
+        }
+
+        if (status != NV_OK)
+            return status;
+    }
 
     pMap->winStart = winStart;
     pMap->winLen = mapSize;
@@ -4331,7 +4538,10 @@ _nvGpuOpsDynBar1MapWindow(subDeviceDesc *rmSubDevice,
 
     // The remote lock makes this reservation atomic with respect to all other
     // clients.  Charge the actual rounded VA allocation, not just mapSize.
-    status = _nvGpuOpsDynBar1BudgetReserve(pRemoteGpu, pMap->budgetSize);
+    status = _nvGpuOpsDynBar1BudgetReserve(pRemoteGpu,
+                                           pMap->mappingGpuInstance,
+                                           pMap->budgetSize,
+                                           pMap->bDemand);
     if (status != NV_OK)
         goto fail;
     pMap->bBudgetReserved = NV_TRUE;
@@ -4437,6 +4647,27 @@ fail:
     }
 
     // Fully released: the record is again windowless and retryable.
+    //
+    // F2 census law (Qwen3.8 post-mortem): a refused window must name its
+    // own cause.  Before this print existed, 76 refusals ran with the cause
+    // nowhere in the log (our budget gate and the VA allocator both print
+    // for their own failures, so a silent INSUFFICIENT_RESOURCES arriving
+    // here was unattributable and took ftrace plus five crashes to pin
+    // down).  Rate-limited like every other census line.
+    if (nv_dynbar1_log_ratelimit())
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "DYNBAR1: GPU%u->GPU%u %s window establish FAILED "
+                  "hMem 0x%x status=%s win=0x%llx+0x%llx alloc=0x%llx "
+                  "mapped=0x%llx windows=%u BAR1=0x%llx\n",
+                  pMap->mappingGpuInstance, remoteInst,
+                  pMap->bDemand ? "demand" : "eager",
+                  pMap->hDupMemory, nvstatusToString(status),
+                  winStart, mapSize, allocSize,
+                  g_dynBar1P2PRemoteMappedBytes[remoteInst],
+                  g_dynBar1P2PRemoteWindowCount[remoteInst], bar1Size);
+    }
+
     pMap->winStart = 0;
     pMap->winLen = 0;
     return status;
@@ -4455,6 +4686,7 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
                        OBJGPU *pRemoteGpu,
                        MEMORY_DESCRIPTOR *pAllocMemDesc,
                        NvHandle hDupMemory,
+                       struct gpuAddressSpace *pVaSpace,
                        NvBool bDemandMarker,
                        RmPhysAddr *pWindowDmaBase)
 {
@@ -4464,7 +4696,7 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
 
     if ((rmSubDevice == NULL) || (pMappingGpu == NULL) ||
         (pRemoteGpu == NULL) || (pAllocMemDesc == NULL) ||
-        (pWindowDmaBase == NULL))
+        (pVaSpace == NULL) || (pWindowDmaBase == NULL))
         return NV_ERR_INVALID_ARGUMENT;
 
     if ((allocSize == 0) || (allocSize > pAllocMemDesc->ActualSize))
@@ -4479,6 +4711,7 @@ _nvGpuOpsDynBar1Create(subDeviceDesc *rmSubDevice,
     pMap->mappingGpuInstance = gpuGetInstance(pMappingGpu);
     pMap->pRemoteGpu = pRemoteGpu;
     pMap->pAllocMemDesc = pAllocMemDesc;
+    pMap->pOwnerVaSpace = pVaSpace;
     pMap->size = allocSize;
     pMap->iovaspaceId = pMappingGpu->busInfo.iovaspaceId;
     pMap->mapRange = mrangeMake(0, 0);
@@ -4553,6 +4786,7 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
                           OBJGPU *pRemoteGpu,
                           MEMORY_DESCRIPTOR *pAllocMemDesc,
                           NvHandle hDupMemory,
+                          struct gpuAddressSpace *pVaSpace,
                           NvBool bDemandFetch,
                           NvU64 offset,
                           NvU64 size,
@@ -4562,20 +4796,29 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
                           NvU64 *pWinOff,
                           NvU64 *pWinLen,
                           NvU64 *pEvictBase,
-                          NvU64 *pEvictLen)
+                          NvU64 *pEvictLen,
+                          NvU64 *pEvictHandle)
 {
     extern NvBool nv_dynbar1_log_ratelimit(void);
     NV_STATUS status;
     gpuDynBar1P2PMapping *pMap;
+    gpuDynBar1P2PMapping *pVictim;
+    gpuDynBar1P2PMapping *pScan;
     NvU64 allocSize = memdescGetSize(pAllocMemDesc);
     NvU64 winEnd;
     NvU64 winLen;
     NvU64 winStart;
+    // Bytes freed by a commit (M4 self slide or M4.3 cross-record steal)
+    // before the establish below; our lookahead window shrinks to this
+    // (universal byte-conservation law: a commit never grows the owner's
+    // mapped total).  0 = not a commit call.
+    NvU64 stealFreed = 0;
 
     if ((rmSubDevice == NULL) || (rmSubDevice->pDynBar1Mutex == NULL) ||
         (pWindowDmaBase == NULL) || (pWinOff == NULL) || (pWinLen == NULL) ||
+        (pEvictHandle == NULL) ||
         (pMappingGpu == NULL) || (pRemoteGpu == NULL) ||
-        (pAllocMemDesc == NULL))
+        (pAllocMemDesc == NULL) || (pVaSpace == NULL))
         return NV_ERR_INVALID_STATE;
 
     *pWindowDmaBase = 0;
@@ -4583,6 +4826,7 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
     *pWinLen = 0;
     *pEvictBase = 0;
     *pEvictLen = 0;
+    *pEvictHandle = 0;
 
     // Map-time fetches are UVM's PTE-buffer chunks and carry no windowing
     // alignment promise; only the fault-driven fetch must be 2 MB aligned
@@ -4609,14 +4853,15 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         }
 
         status = _nvGpuOpsDynBar1Create(rmSubDevice, pMappingGpu, pRemoteGpu,
-                                        pAllocMemDesc, hDupMemory, NV_TRUE,
-                                        pWindowDmaBase);
+                                        pAllocMemDesc, hDupMemory, pVaSpace,
+                                        NV_TRUE, pWindowDmaBase);
         goto out;
     }
 
     if ((pMap->mappingGpuInstance != gpuGetInstance(pMappingGpu)) ||
         (pMap->pRemoteGpu != pRemoteGpu) ||
         (pMap->pAllocMemDesc != pAllocMemDesc) ||
+        (pMap->pOwnerVaSpace != pVaSpace) ||
         (pMap->size != allocSize))
     {
         status = NV_ERR_INVALID_STATE;
@@ -4658,6 +4903,7 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         // Coverage reuse proves the working set is advancing inside the live
         // window: refund the slide budget (livelocks never reuse coverage).
         pMap->slidesSinceService = 0;
+        pMap->lastServed = ++rmSubDevice->dynBar1Seq;
         status = NV_OK;
         goto out;
     }
@@ -4748,11 +4994,78 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
                   "slide (was 0x%llx+0x%llx)\n",
                   pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
                   hDupMemory, pMap->winStart, pMap->winLen);
+        // Byte conservation (universal commit law): a commit - self slide
+        // or cross-record steal - may claim at most what it just freed.
+        // Re-claiming the full lookahead after releasing a smaller window
+        // grows the owner's mapped total and re-refuses at a full arena
+        // with no nomination left (measured: self-slide commit NO_MEMORY).
+        stealFreed = pMap->winLen;
+
         pMap->bEvictPending = NV_FALSE;
         pMap->winStart = 0;
         pMap->winLen = 0;
         pMap->slidesSinceService++;
         // fall through: the establish path below remaps at the new range
+    }
+
+    // M4.3 pool-steal commit: the previous refusal nominated a live window of
+    // ANOTHER demand record on this same remote GPU as the space to reclaim
+    // (the aperture budget is per owner; this record has no window of its own
+    // to slide).  UVM revoked the victim's translations first - it was told
+    // whose window to revoke via demandEvictHandle.  Release the victim's
+    // window and establish this record's in this same locked call.  Any
+    // inconsistency (victim vanished, not armed, or self) fails closed; UVM
+    // latches and the containment path takes over.
+    if (bEvictCommit && (pMap->evictVictim != 0))
+    {
+        pVictim = _nvGpuOpsDynBar1Find(rmSubDevice, pMap->evictVictim);
+        if ((pVictim == NULL) || (pVictim == pMap) ||
+            (pVictim->pOwnerVaSpace != pMap->pOwnerVaSpace) ||
+            !pVictim->bEvictPending || (pVictim->winLen == 0))
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "DEMANDWIN: GPU%u->GPU%u hMem 0x%x steal commit with no "
+                      "armed victim (hMem 0x%x); failing closed\n",
+                      pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                      hDupMemory, pMap->evictVictim);
+            status = NV_ERR_INVALID_STATE;
+            goto out;
+        }
+
+        status = _nvGpuOpsDynBar1ReleaseResources(rmSubDevice, pVictim,
+                                                  NV_TRUE);
+        if (status != NV_OK)
+        {
+            pVictim->bTeardownFailed = NV_TRUE;
+            pVictim->teardownStatus = status;
+            NV_PRINTF(LEVEL_ERROR,
+                      "DEMANDWIN: GPU%u->GPU%u hMem 0x%x steal victim hMem "
+                      "0x%x window teardown failed (%s); record poisoned\n",
+                      pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                      hDupMemory, pVictim->hDupMemory,
+                      nvstatusToString(status));
+            goto out;
+        }
+
+        // Census law: ERROR tier is the census tier; nomination (ERROR) and
+        // its release must pair in the log or steals look unconfirmed.
+        NV_PRINTF(LEVEL_ERROR,
+                  "DEMANDWIN: GPU%u->GPU%u hMem 0x%x steal released victim "
+                  "hMem 0x%x (window was 0x%llx+0x%llx)\n",
+                  pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                  hDupMemory, pVictim->hDupMemory,
+                  pVictim->winStart, pVictim->winLen);
+
+        // Byte conservation: cap our window at what the victim just freed.
+        stealFreed = pVictim->winLen;
+
+        pVictim->bEvictPending = NV_FALSE;
+        pVictim->winStart = 0;
+        pVictim->winLen = 0;
+        pMap->evictVictim = 0;
+        pMap->evictStart = 0;
+        pMap->evictLen = 0;
+        // fall through: the establish path below claims the freed space
     }
 
     // Establish the window for this (allocation, accessor) request: the
@@ -4779,8 +5092,21 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
     if (size > allocSize - offset)
         size = allocSize - offset;
 
+    // Window sizing (unchanged M4 semantics): forward-anchored lookahead
+    // up to the policy cap; small maps take their real size.  An F1-era
+    // BAR1/32 demand-window clamp lived here, but live-fire retired it:
+    // a window smaller than a divergent reader's fault stride converts
+    // concurrent faults into a replay convoy (each slide revokes coverage
+    // another warp's replay needs -> endless refaults -> fatal GPU
+    // timeout; measured 50x event explosion + Xid on a 2G grid-stride
+    // shape that the full policy-cap window served in seconds).  Protecting
+    // the arena from big windows is the steal machinery's job, not the
+    // sizing rule's.  The one cap that stands is the commit byte law:
+    // a slide/steal commit claims no more than the bytes it just freed.
     winStart = offset;
     winLen = size;
+    if ((stealFreed != 0) && (maxWinLen > stealFreed))
+        maxWinLen = stealFreed;
     if (maxWinLen > winLen)
     {
         if (portSafeAddU64(offset, maxWinLen, &winEnd) && (winEnd <= allocSize))
@@ -4800,12 +5126,151 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         *pWinOff = pMap->winStart;
         *pWinLen = pMap->winLen;
         pMap->bEvictPending = NV_FALSE;
+        // Disarm any stale nomination from an abandoned protocol move (an
+        // armed victim that will never see its commit would otherwise be
+        // pinned out of the steal pool for the rest of its life).
+        if (pMap->evictVictim != 0)
+        {
+            pScan = _nvGpuOpsDynBar1Find(rmSubDevice, pMap->evictVictim);
+            if ((pScan != NULL) && (pScan != pMap) &&
+                (pScan->pOwnerVaSpace == pMap->pOwnerVaSpace))
+                pScan->bEvictPending = NV_FALSE;
+        }
+        pMap->evictVictim = 0;
+        pMap->evictStart = 0;
+        pMap->evictLen = 0;
+        pMap->lastServed = ++rmSubDevice->dynBar1Seq;
 
         NV_PRINTF(LEVEL_INFO,
                   "DEMANDWIN: GPU%u->GPU%u hMem 0x%x window established "
                   "0x%llx+0x%llx\n",
                   pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
                   hDupMemory, pMap->winStart, pMap->winLen);
+        goto out;
+    }
+
+    // M4.3 pool pressure: demand has filled its allowance up to the anchor
+    // ceiling (each window is otherwise permanent; only this path recycles
+    // them).  Nominate the least-recently-served live demand window of this
+    // SAME owner (pRemoteGpu - its aperture is the one that refused) and
+    // this same accessor list as a steal victim; UVM revokes the VICTIM's
+    // translations (demandEvictHandle names its record) and the commit retry
+    // frees it and establishes this one.  Same laws as the self slide: one
+    // nomination per fault, steals count against slidesSinceService
+    // (coverage reuse refunds), the commit path never re-nominates, and a
+    // budget-exhausted or victimless refusal carries no evict info so UVM
+    // latches exactly as before - no livelock is reachable.
+    //
+    // Two refusal sources, one protocol: NV_ERR_INSUFFICIENT_RESOURCES is
+    // kbus refusing the aperture at map time; NV_ERR_NO_MEMORY is OUR BUDGET
+    // layer (METHOD3) refusing at the anchor ceiling before kbus is even
+    // asked.  Both mean "aperture full" and both steal.  (A genuine
+    // portMemAlloc NO_MEMORY inside MapWindow is indistinguishable; it makes
+    // this nomination pointless - the commit fails closed again after
+    // releasing one victim, which is survivable kernel-OOM physics, not a
+    // correctness hole.)
+    if (((status == NV_ERR_INSUFFICIENT_RESOURCES) ||
+         (status == NV_ERR_NO_MEMORY)) && !bEvictCommit)
+    {
+        if (pMap->slidesSinceService >= DYNBAR1_SLIDE_BUDGET)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "DEMANDWIN: GPU%u->GPU%u hMem 0x%x steal budget %u "
+                      "exhausted at request 0x%llx+0x%llx; latching\n",
+                      pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                      hDupMemory, DYNBAR1_SLIDE_BUDGET, offset, size);
+            goto out;
+        }
+
+        pVictim = NULL;
+        {
+            // Census law: the victimless refusal must name WHY the scan
+            // was empty, or the latch is undiagnosable (measured: three
+            // steer deaths died through a silent goto out).
+            NvU32 skipSelf = 0, skipDead = 0, skipEvict = 0, skipDrain = 0,
+                    skipRemote = 0, skipVa = 0, total = 0;
+
+            for (pScan = rmSubDevice->pDynBar1List; pScan != NULL;
+                 pScan = pScan->pNext)
+            {
+                total++;
+                if (pScan == pMap)
+                {
+                    skipSelf++;
+                    continue;
+                }
+                if (!pScan->bDemand || (pScan->winLen == 0))
+                {
+                    skipDead++;   // eager, or demand with no live window
+                    continue;
+                }
+                if (pScan->bEvictPending)
+                {
+                    skipEvict++;
+                    continue;
+                }
+                if (pScan->bDraining || pScan->bTeardownFailed)
+                {
+                    skipDrain++;
+                    continue;
+                }
+                if (pScan->pRemoteGpu != pMap->pRemoteGpu)
+                {
+                    skipRemote++;
+                    continue;
+                }
+                if (pScan->pOwnerVaSpace != pMap->pOwnerVaSpace)
+                {
+                    skipVa++;
+                    continue;
+                }
+
+                // Victim size law: the commit releases exactly ONE victim
+                // (one-nomination law), so instead of requiring a victim at
+                // least as big as our lookahead window (which starves the
+                // pool: live windows shrink to tail sizes), the requester
+                // SHRINKS its window to the victim's (see stealFreed at
+                // establish).  Total mapped bytes never grow across a
+                // steal, so both the soft ceiling and the true kbus arena
+                // - which accepted the status quo - must accept the swap.
+                // The window still always covers the fault chunk (every
+                // window >= 2 MB, fetch is 2 MB aligned).
+                if ((pVictim == NULL) || (pScan->lastServed < pVictim->lastServed))
+                    pVictim = pScan;
+            }
+
+            if (pVictim == NULL)
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                          "DEMANDWIN: GPU%u->GPU%u hMem 0x%x steal scan empty: "
+                          "total %u self %u no-window %u evict-armed %u "
+                          "draining %u other-remote %u other-vaspace %u; "
+                          "refusal stands\n",
+                          pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                          hDupMemory, total, skipSelf, skipDead, skipEvict,
+                          skipDrain, skipRemote, skipVa);
+                goto out;   // nothing evictable: the refusal stands (fail closed)
+            }
+        }
+
+        pMap->slidesSinceService++;
+        pMap->evictVictim = pVictim->hDupMemory;
+        pMap->evictStart = pVictim->winStart;
+        pMap->evictLen = pVictim->winLen;
+        pVictim->bEvictPending = NV_TRUE;
+
+        *pEvictBase = pVictim->winStart;
+        *pEvictLen = pVictim->winLen;
+        *pEvictHandle = pVictim->hDupMemory;
+
+        NV_PRINTF(LEVEL_ERROR,
+                  "DEMANDWIN: GPU%u->GPU%u hMem 0x%x pool full: steal victim "
+                  "hMem 0x%x window 0x%llx+0x%llx (revoke then commit)\n",
+                  pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                  hDupMemory, pVictim->hDupMemory,
+                  pVictim->winStart, pVictim->winLen);
+
+        status = NV_ERR_MORE_PROCESSING_REQUIRED;
     }
 
 out:
@@ -4819,6 +5284,7 @@ _nvGpuOpsDynBar1GetOrCreate(subDeviceDesc *rmSubDevice,
                             OBJGPU *pRemoteGpu,
                             MEMORY_DESCRIPTOR *pAllocMemDesc,
                             NvHandle hDupMemory,
+                            struct gpuAddressSpace *pVaSpace,
                             RmPhysAddr *pWindowDmaBase)
 {
     NV_STATUS status;
@@ -4853,6 +5319,7 @@ _nvGpuOpsDynBar1GetOrCreate(subDeviceDesc *rmSubDevice,
         else if ((pMap->mappingGpuInstance != gpuGetInstance(pMappingGpu)) ||
                  (pMap->pRemoteGpu != pRemoteGpu) ||
                  (pMap->pAllocMemDesc != pAllocMemDesc) ||
+                 (pMap->pOwnerVaSpace != pVaSpace) ||
                  (pMap->size != memdescGetSize(pAllocMemDesc)))
             status = NV_ERR_INVALID_STATE;
         else
@@ -4864,8 +5331,8 @@ _nvGpuOpsDynBar1GetOrCreate(subDeviceDesc *rmSubDevice,
     else
     {
         status = _nvGpuOpsDynBar1Create(rmSubDevice, pMappingGpu, pRemoteGpu,
-                                        pAllocMemDesc, hDupMemory, NV_FALSE,
-                                        pWindowDmaBase);
+                                        pAllocMemDesc, hDupMemory, pVaSpace,
+                                        NV_FALSE, pWindowDmaBase);
     }
 
 out:
@@ -6462,12 +6929,13 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                 status = _nvGpuOpsDynBar1DemandGet(
                              vaSpace->device->rmSubDevice, pMappingGpu,
                              pAdjustedMemDesc->pGpu, pAdjustedMemDesc,
-                             hMemory, bDemandFetch, offset, size,
+                             hMemory, vaSpace, bDemandFetch, offset, size,
                              dynBar1PolicyCap, bDemandEvictCommit,
                              &dynBar1DmaBase, &dynBar1WinOff,
                              &dynBar1WinLen,
                              &pGpuExternalMappingInfo->demandEvictBase,
-                             &pGpuExternalMappingInfo->demandEvictLength);
+                             &pGpuExternalMappingInfo->demandEvictLength,
+                             &pGpuExternalMappingInfo->demandEvictHandle);
                 if (status != NV_OK)
                     goto freeGpaMemdesc;
 
@@ -6505,7 +6973,7 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                                                  pMappingGpu,
                                                  pAdjustedMemDesc->pGpu,
                                                  pAdjustedMemDesc,
-                                                 hMemory,
+                                                 hMemory, vaSpace,
                                                  &dynBar1DmaBase);
             if ((status == NV_ERR_INSUFFICIENT_RESOURCES) &&
                 (pGpuExternalMappingInfo != NULL))
@@ -6538,12 +7006,13 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                 status = _nvGpuOpsDynBar1DemandGet(
                              vaSpace->device->rmSubDevice, pMappingGpu,
                              pAdjustedMemDesc->pGpu, pAdjustedMemDesc,
-                             hMemory, NV_FALSE, offset, size,
+                             hMemory, vaSpace, NV_FALSE, offset, size,
                              dynBar1PolicyCap, NV_FALSE,
                              &dynBar1DmaBase, &dynBar1WinOff,
                              &dynBar1WinLen,
                              &pGpuExternalMappingInfo->demandEvictBase,
-                             &pGpuExternalMappingInfo->demandEvictLength);
+                             &pGpuExternalMappingInfo->demandEvictLength,
+                             &pGpuExternalMappingInfo->demandEvictHandle);
                 if (status != NV_OK)
                     goto freeGpaMemdesc;
 

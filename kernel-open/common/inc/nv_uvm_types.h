@@ -514,6 +514,13 @@ typedef struct UvmGpuExternalMappingInfo_tag
     // before re-issuing the fetch with bDemandEvictCommit.
     NvU64 demandEvictBase;
     NvU64 demandEvictLength;
+
+    // Out (M4.3 pool stealing): non-zero demandEvictHandle on
+    // NV_ERR_MORE_PROCESSING_REQUIRED means the window to revoke belongs to
+    // ANOTHER demand record - the handle names it, and UVM must revoke that
+    // record's mappings (on the requesting GPU) before the commit retry.
+    // Zero keeps the M4 protocol: the window is the requesting mapping's own.
+    NvU64 demandEvictHandle;
 } UvmGpuExternalMappingInfo;
 
 typedef struct UvmGpuExternalPhysAddrInfo_tag

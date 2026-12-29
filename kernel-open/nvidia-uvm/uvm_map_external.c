@@ -1776,6 +1776,107 @@ static NV_STATUS uvm_ext_map_demand_evict_window(uvm_va_range_external_t *extern
 }
 
 //
+// dynamic BAR1 P2P tier-2 M4.3 (pool stealing).  RM reported (via
+// demandEvictHandle) that the window to revoke for the current demand fetch
+// belongs to ANOTHER demand record of the same owner: revoke exactly like the
+// M4 self-slide, but anchored at the VICTIM's mappings - every mapping of the
+// victim allocation on this GPU whose allocation range overlaps
+// [evict_base, evict_base+evict_len) gets its PTEs cleared (back to marker
+// form) and its TLB entries flushed before returning, so RM can release the
+// window and hand the space to the requester in the commit retry.  The victim
+// is never latched: its next touch re-establishes a window normally and the
+// pool decides again.
+//
+// Fail closed if no mapping of this va_space carries the handle on this GPU:
+// UVM cannot prove the victim's translations are dead, so the caller latches
+// (demand-failure law) rather than let RM free a possibly-translated window.
+// (A handle collision after teardown can only ever revoke a demand map early;
+// marker PTEs make that self-healing - the next access re-serves.)
+//
+// The caller holds the va_space read lock plus the range tree of the FAULTED
+// mapping (locked_tree); every other per-GPU tree is locked by this function
+// only for its lookup pass.  No path here holds two trees at once other than
+// this function's sequential one-tree-at-a-time passes, so no lock order
+// exists to invert.
+//
+static NV_STATUS uvm_ext_map_demand_evict_by_handle(uvm_va_space_t *va_space,
+                                                    uvm_gpu_t *gpu,
+                                                    NvU64 evict_handle,
+                                                    NvU64 evict_base,
+                                                    NvU64 evict_len,
+                                                    uvm_ext_gpu_range_tree_t *locked_tree)
+{
+    uvm_va_range_t *va_range;
+    bool found = false;
+
+    uvm_assert_rwsem_locked_read(&va_space->lock);
+
+    for (va_range = uvm_va_space_iter_first(va_space, 0, NV_U64_MAX);
+         va_range != NULL;
+         va_range = uvm_va_space_iter_next(va_range, NV_U64_MAX)) {
+        uvm_va_range_external_t *external;
+        uvm_ext_gpu_range_tree_t *tree;
+        uvm_range_tree_node_t *node;
+        uvm_ext_gpu_map_t *victim_map = NULL;
+        bool we_locked = false;
+        NV_STATUS s = NV_OK;
+
+        if (va_range->type != UVM_VA_RANGE_TYPE_EXTERNAL)
+            continue;
+
+        external = uvm_va_range_to_external(va_range);
+        tree = uvm_ext_gpu_range_tree(external, gpu);
+
+        if (tree != locked_tree) {
+            uvm_mutex_lock(&tree->lock);
+            we_locked = true;
+        }
+
+        for (node = uvm_range_tree_iter_first(&tree->tree, 0, NV_U64_MAX);
+             node != NULL;
+             node = uvm_range_tree_iter_next(&tree->tree, node, NV_U64_MAX)) {
+            uvm_ext_gpu_map_t *map = uvm_ext_gpu_map_container(node);
+
+            if ((map->mem_handle != NULL) &&
+                (map->mem_handle->rm_handle == evict_handle)) {
+                victim_map = map;
+                break;
+            }
+        }
+
+        if (victim_map) {
+            if (!victim_map->dynbar1) {
+                // Same law as the self-slide: a mapping without demand state
+                // cannot be proven covered.
+                UVM_ERR_PRINT("dynamic BAR1 P2P: pool steal on %s hit victim handle 0x%llx mapping [0x%llx, 0x%llx] without demand state; refusing\n",
+                              uvm_gpu_name(gpu), evict_handle,
+                              victim_map->base.node.start,
+                              victim_map->base.node.end);
+                s = NV_ERR_INVALID_STATE;
+            } else {
+                s = uvm_ext_map_demand_evict_window(external, gpu, victim_map,
+                                                    evict_base, evict_len);
+            }
+            found = true;
+        }
+
+        if (we_locked)
+            uvm_mutex_unlock(&tree->lock);
+
+        if (s != NV_OK)
+            return s;
+    }
+
+    if (!found) {
+        UVM_ERR_PRINT("dynamic BAR1 P2P: pool steal victim handle 0x%llx not found on %s of this va_space; refusing\n",
+                      evict_handle, uvm_gpu_name(gpu));
+        return NV_ERR_INVALID_STATE;
+    }
+
+    return NV_OK;
+}
+
+//
 // dynamic BAR1 P2P tier-2 (RMDynBar1DemandWindow) demand-window fault
 // service. See the header comment in uvm_map_external.h.
 //
@@ -1804,6 +1905,13 @@ static NV_STATUS uvm_ext_map_demand_evict_window(uvm_va_range_external_t *extern
 // GPU (uvm_ext_map_demand_evict_window), re-issues the fetch with
 // bDemandEvictCommit, and RM swaps the window in one locked step. One slide
 // attempt per fault; any other failure still closes demand per the law above.
+//
+// M4.3 exception to the exception (pool stealing): when demandEvictHandle
+// additionally names ANOTHER demand record, the reported window is that
+// victim's (the demand pool was full); UVM revokes the VICTIM's mappings
+// (uvm_ext_map_demand_evict_by_handle) and commits - RM frees the victim's
+// window and establishes ours in one locked step. The victim stays armed;
+// its next touch re-windows normally.
 //
 NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
                                            uvm_gpu_t *gpu,
@@ -1950,22 +2058,33 @@ NV_STATUS uvm_ext_map_demand_service_fault(uvm_va_space_t *va_space,
     // M4 window sliding: RM refused because another range of this allocation
     // holds the live window. Revoke the window's translations on this GPU
     // (TLB flushed and fully waited), then commit the swap in one locked RM
-    // step. Single attempt only: any further refusal closes demand for this
+    // step. M4.3: when demandEvictHandle names ANOTHER record (the demand
+    // pool is full), the window to revoke is that victim's, not ours.
+    // Single attempt only: any further refusal closes demand for this
     // mapping (livelock law).
     if ((status == NV_ERR_MORE_PROCESSING_REQUIRED) &&
         (mapping_info.demandEvictLength != 0)) {
         NvU64 evict_base = mapping_info.demandEvictBase;
         NvU64 evict_len = mapping_info.demandEvictLength;
 
-        status = uvm_ext_map_demand_evict_window(uvm_va_range_to_external(va_range),
-                                                 gpu, ext_map,
-                                                 evict_base, evict_len);
+        if ((mapping_info.demandEvictHandle == 0) ||
+            (mapping_info.demandEvictHandle == ext_map->mem_handle->rm_handle)) {
+            status = uvm_ext_map_demand_evict_window(uvm_va_range_to_external(va_range),
+                                                     gpu, ext_map,
+                                                     evict_base, evict_len);
+        } else {
+            status = uvm_ext_map_demand_evict_by_handle(va_space, gpu,
+                                                        mapping_info.demandEvictHandle,
+                                                        evict_base, evict_len,
+                                                        range_tree);
+        }
         if (status == NV_OK) {
             mapping_info.bDemandEvictCommit = NV_TRUE;
             mapping_info.numWrittenPtes = 0;
             mapping_info.numRemainingPtes = 0;
             mapping_info.demandEvictBase = 0;
             mapping_info.demandEvictLength = 0;
+            mapping_info.demandEvictHandle = 0;
 
             status = uvm_rm_locked_call(nvUvmInterfaceGetExternalAllocPtes(gpu_va_space->duped_gpu_va_space,
                                                                            ext_map->mem_handle->rm_handle,
