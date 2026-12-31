@@ -573,6 +573,20 @@ static void nv_rebar_manifest_arm_disable(const struct pci_dev *dev)
         pci_name(dev));
 }
 
+/*
+ * M15 #7: the default DESIRABLE BAR1 growth target when the manifest
+ * states none (per-device or global).  Declared by the operator
+ * 2026-12-31; provenance = the certified era's desirable size - the
+ * largest power of two <= the 20G framebuffers of the fleet the era
+ * was certified on (BAR1 beyond FB is dead aperture, and FB size is
+ * not visible to the OS side at geometry decision time, so the
+ * desirable half of the formula is declaration, not derivation).
+ * The measured fabric ceiling caps it wherever the ceiling is
+ * meaningful, and the device's own ReBAR capability table always
+ * caps it; growth-only stays the callers' discipline.
+ */
+#define NV_REBAR_DEFAULT_TARGET_MB 16384
+
 static u64 nv_rebar_derived_target(struct pci_dev *self);
 static u64 nv_rebar_fabric_ceiling(struct pci_dev *self);
 
@@ -648,14 +662,14 @@ static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
     if (target_found) {
         limit_bytes = (u64)target_mb * 1024 * 1024;
     } else {
-        /* M15 #1: no typed target - derive one from the measured fabric
-         * ceiling instead of falling through to "largest supported". */
+        /* M15 #7: no manifest target - the declared desirable default,
+         * capped by the measured ceiling and the card's ReBAR table. */
         u64 der = nv_rebar_derived_target(pci_dev);
 
         if (der != 0) {
             limit_bytes = der;
             nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: %s derived BAR1 target %lluM (live aperture budget)\n",
+                "NVRM: rebar: %s default BAR1 target %lluM (no manifest target)\n",
                 pci_name(pci_dev), der >> 20);
         }
     }
@@ -668,6 +682,24 @@ static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
      * the capped limit - a graceful step-down, never a forced
      * intermediate size, never a failed resize.  A ceiling of 0 is
      * "fabric unknown" = no cap: the live-certed typed path.
+     */
+    if (NVreg_ResizableBarMaxMB != 0)
+    {
+        cap_bytes = (u64)NVreg_ResizableBarMaxMB * 1024 * 1024;
+        if ((limit_bytes == ~(u64)0) || (cap_bytes < limit_bytes))
+            limit_bytes = cap_bytes;
+    }
+
+    /*
+     * M15 #6 (reordered by #7): the measured fabric ceiling CAPS the
+     * limit.  The typed, global, or default-desired target is the
+     * DESIRABLE size; where the fabric says less, the size scan below
+     * steps down gracefully (largest supported under the capped
+     * limit), never a forced intermediate, never a shrink; ceiling 0
+     * = fabric unknown = no cap.  Applied after every declared limit
+     * source (target, NVreg_ResizableBarMaxMB) and strictly BEFORE
+     * the size scan, so the cap always bounds the selected size and
+     * the printed limit is the one the scan will honor.
      */
     {
         u64 ceil = nv_rebar_fabric_ceiling(pci_dev);
@@ -682,13 +714,6 @@ static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
         if ((ceil != 0) && ((limit_bytes == ~(u64)0) ||
                             (ceil < limit_bytes)))
             limit_bytes = ceil;
-    }
-
-    if (NVreg_ResizableBarMaxMB != 0)
-    {
-        cap_bytes = (u64)NVreg_ResizableBarMaxMB * 1024 * 1024;
-        if ((limit_bytes == ~(u64)0) || (cap_bytes < limit_bytes))
-            limit_bytes = cap_bytes;
     }
 
     requested_size = fls(sizes) - 1;
@@ -2641,29 +2666,33 @@ static u64 nv_rebar_fabric_ceiling(struct pci_dev *self)
 }
 
 /*
- * M15 #5 (rewritten M15 #1): the derived growth target is now simply the
- * largest size this GPU's ReBAR table supports that fits under the
- * fabric ceiling - the R/(2n) rule above replaces the boot-B formula,
- * which divided the 256G host window by 2 and demanded 32G per card
- * inside a 128G root port (boot-B wreckage; the ceiling recomputes that
- * request as illegal by construction).  Returns 0 when nothing is
- * derivable: nothing typed + nothing derived = firmware's BAR stays.
+ * M15 #7 (was M15 #5/#1): resolve the DEFAULT growth target for a GPU
+ * the manifest never spoke to: the largest size this GPU's ReBAR table
+ * supports that fits under min(declared desirable default, fabric
+ * ceiling).  Unlike the old pure-ceiling rule, an unmeasurable ceiling
+ * no longer means "no target" - the operator's declaration stands and
+ * the takeover's own fail-closed machinery (extent half-aperture law,
+ * honest-envelope clamps, readback gates) guards placement; this also
+ * retires forever the stock "largest supported" fall-through that a
+ * missing manifest used to reach (32G+ BARs, boot-B class).
+ * Returns 0 only when the ReBAR table yields nothing plannable.
  */
 static u64 nv_rebar_derived_target(struct pci_dev *self)
 {
+	u64 want = (u64)NV_REBAR_DEFAULT_TARGET_MB * 1024 * 1024;
 	u64 ceiling = nv_rebar_fabric_ceiling(self);
 	unsigned long sizes;
 	int exp;
 
-	if (ceiling == 0)
-		return 0;
+	if ((ceiling != 0) && (ceiling < want))
+		want = ceiling;
 
 	sizes = pci_rebar_get_possible_sizes(self, NV_GPU_BAR1);
 	if (sizes == 0)
 		return 0;
 	for (exp = fls64(sizes) - 1; exp >= 0; exp--) {
 		if (test_bit(exp, &sizes) &&
-		    pci_rebar_size_to_bytes(exp) <= ceiling)
+		    pci_rebar_size_to_bytes(exp) <= want)
 			return pci_rebar_size_to_bytes(exp);
 	}
 	return 0;
@@ -7827,15 +7856,15 @@ static void nv_resize_bars_before_bind(void)
             continue;
         }
         if (!found) {
-            /* M15 #1: no typed target for this row - plan it toward the
-             * derived aperture-budget target if one exists. */
+            /* M15 #7: no manifest target for this row - plan it on the
+             * declared desirable default (ceiling- and table-capped). */
             u64 der = nv_rebar_derived_target(dev);
 
             if (der == 0)
                 continue;
             target_mb = (u32)(der >> 20);
             nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: %s row target derived %uM (live aperture budget)\n",
+                "NVRM: rebar: %s row default target %uM (no manifest target)\n",
                 pci_name(dev), target_mb);
         }
 
@@ -8712,7 +8741,7 @@ static void nv_resize_bars_before_bind(void)
                                            &t_found) != NV_OK)
             continue;
         if (!t_found) {
-            /* M15 #1: derived row targets are held to the same
+            /* M15 #7: default-target rows are held to the same
              * no-bind-time-re-inflation discipline as typed ones. */
             u64 der = nv_rebar_derived_target(plan[i].dev);
 
