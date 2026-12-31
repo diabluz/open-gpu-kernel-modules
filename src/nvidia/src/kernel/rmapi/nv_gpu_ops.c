@@ -3828,11 +3828,80 @@ done:
 // the duped handle is live; a later mapping request reuses the same window.
 // Livelock-prevention law (boot-45): slides must be bounded by evidence of
 // progress, not just by the absence of a fault.  A record may slide its
-// window at most this many times without a single request landing INSIDE the
-// live window (coverage reuse = forward progress).  The grid-anchored window
-// trial livelocked two resident blocks at ~95 slides/s with zero progress
-// for 600 s; the budget turns that into a bounded, contained latch instead.
-#define DYNBAR1_SLIDE_BUDGET 1024
+// window at most _nvGpuOpsDynBar1SlideBudget(owner) times without a single
+// request landing INSIDE the live window (coverage reuse = forward
+// progress).  The grid-anchored window trial livelocked two resident blocks
+// at ~95 slides/s with zero progress for 600 s; the budget turns that into
+// a bounded, contained latch instead.
+//
+// M14 (no-era-constants law): the budget was a literal 1024 - a boot-45-era
+// compromise between that era's legitimate sweeps and that era's livelock.
+// The physical scale of "how many non-covering moves can a sweep make
+// before it must be oscillating" is the number of DISTINCT window anchors
+// the owner's aperture offers at the demand tier's 2 MB quantum: a sweep
+// that touches every anchor once has walked the whole aperture without
+// repeating itself, and only past that count is a repeat - oscillation -
+// provable.  aperture / 2M therefore scales the valve with the machine
+// (an 8 G regression latches twice as early, a future 32 G tolerates twice
+// as many) with zero tuning.  Both inputs are live/solid truth: the owner's
+// established BAR1 size and the RM_PAGE_SIZE_2M window quantum.
+static NvU32
+_nvGpuOpsDynBar1SlideBudget
+(
+    OBJGPU *pOwnerGpu
+)
+{
+    return (NvU32)(kbusGetPciBarSize(GPU_GET_KERNEL_BUS(pOwnerGpu), 1) /
+                   RM_PAGE_SIZE_2M);
+}
+
+// Demand-tier policy cap (M13, UVM doctrine: sizes are DERIVED from the
+// aperture and live pressure, never hardcoded per era - cf.
+// uvm_perf_dynamic_threshold recomputing from free/total).  The cap is a
+// function of the owner's live BAR1, and RMDynBar1WindowMaxMB is a
+// working-set HINT clamped at HALF the aperture (two full cap-windows must
+// always fit before the M8.7 fair-share engine, which every establish
+// already sees, engages).  hint == 0 is AUTO: one third of the aperture,
+// the safe equal share of three accessor groups (the demand tier's
+// historic tenant count).  A BAR1 era change - an 8 G regression from a
+// BIOS reset, a card swap, or a failed rebar boot included - re-tunes the
+// whole demand tier with zero manifest edits: the eager boundary, the
+// slide sizing (maxWinLen), the M12 grow target, and BudgetCheck's demand
+// pool (M14: pool = one cap window) are all functions of this one
+// formula.  With M10.2 demotion and M12 grow in place, auto is the safe
+// default; the strict boot-31 requirement-6 semantics of the old 0 value
+// are obsolete.
+static NvU64
+_nvGpuOpsDynBar1PolicyCap
+(
+    OBJGPU *pOwnerGpu
+)
+{
+    NvU64 bar1 = kbusGetPciBarSize(GPU_GET_KERNEL_BUS(pOwnerGpu), 1);
+    NvU64 cap;
+    NvU32 hintMb = 0;
+
+    (void) osReadRegistryDword(pOwnerGpu,
+                               NV_REG_STR_RM_DYN_BAR1_WINDOW_MAX_MB,
+                               &hintMb);
+    if (hintMb == 0)
+    {
+        cap = bar1 / 3;
+    }
+    else
+    {
+        cap = (NvU64)hintMb << 20;
+        if (cap > (bar1 / 2))
+        {
+            cap = bar1 / 2;
+        }
+    }
+    if (cap < RM_PAGE_SIZE_2M)
+    {
+        cap = RM_PAGE_SIZE_2M;
+    }
+    return cap;
+}
 
 typedef struct gpuDynBar1P2PMapping
 {
@@ -3864,7 +3933,8 @@ typedef struct gpuDynBar1P2PMapping
     // bDemandEvictCommit releases that window and maps the new one.  A
     // commit without a preceding refusal fails closed.
     NvBool              bEvictPending;
-    // Slides taken since the last coverage-reuse (see DYNBAR1_SLIDE_BUDGET).
+    // Slides taken since the last coverage-reuse (see
+    // _nvGpuOpsDynBar1SlideBudget).
     NvU32               slidesSinceService;
     // M12 grow-don't-slide (one-correction law): when a fault falls outside
     // the live window, the record may spend ONE lifetime correction on GROW
@@ -3976,13 +4046,24 @@ _nvGpuOpsDynBar1Find(subDeviceDesc *rmSubDevice, NvHandle hDupMemory)
 // Tier-2 pool split (Qwen3.8 post-mortem law: the demand tier is born of
 // aperture FULLNESS, so it can never win space back from the eager tier in
 // one shared budget - service was structurally impossible and the fail-closed
-// law turned that into Xid-31 context death).  The top DYNBAR1_DEMAND_POOL_
-// SHIFT fraction of the chargeable aperture is reserved for demand windows:
-// eager whole-allocation windows may never charge into it (they demote to
-// demand records instead - the v5 path), while demand windows may use the
-// whole chargeable aperture.  The pool is a CAP on eager overcommit, not idle
-// memory: loads that never touch it are unaffected.
-#define DYNBAR1_DEMAND_POOL_SHIFT 3   // demand pool  = chargeable / 8
+// law turned that into Xid-31 context death).  A share of the chargeable
+// aperture is reserved for demand windows: eager whole-allocation windows
+// may never charge into it (they demote to demand records instead - the v5
+// path), while demand windows may use the whole chargeable aperture.  The
+// pool is a CAP on eager overcommit, not idle memory: loads that never
+// touch it are unaffected.
+//
+// M14 (no-era-constants law): the reserved share used to be a ratio,
+// bar1 >> 3, chosen in the boot-30 era.  The pool's job is to make demand
+// service structurally possible no matter what eager does, and the unit of
+// demand service is ONE POLICY-CAP WINDOW - so the pool is exactly
+// _nvGpuOpsDynBar1PolicyCap(owner): the aperture always keeps at least one
+// maximum-legal demand window beyond eager's reach.  The old ratio could
+// not promise even that: on this very box it guaranteed 2 G against a 5 G
+// legal cap, i.e. the largest legal demand window was bigger than the
+// guarantee itself.  Derived from the cap, the reservation scales with the
+// aperture on every machine by construction, in the same formula family as
+// every other demand-tier size.
 
 static NV_STATUS
 _nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU32 accessorInst,
@@ -4011,13 +4092,33 @@ _nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU32 accessorInst,
     if (pAllowedBytes != NULL)
         *pAllowedBytes = 0;
 
-    if (reserveMb < 8)
-        reserveMb = 8;
-    if (reserveMb > 192)
-        reserveMb = 192;
     reserve = (NvU64)reserveMb << 20;
     bar1Size = kbusGetPciBarSize(GPU_GET_KERNEL_BUS(pRemoteGpu), 1);
     mapped = g_dynBar1P2PRemoteMappedBytes[remoteInst];
+
+    // The demand pool is exactly one policy-cap window (tier-2 pool
+    // split law above).  M14 (no-era-constants law): compute it here,
+    // before the reserve's guardrails are final, because the reserve
+    // bounds must not contradict the pool guarantee.  reserveMb used to
+    // be clamped between the literals 8 and 192 MB - that box's era
+    // again.  Derived instead: the floor is one 2 MB window anchor (a
+    // reserve smaller than the tier's own quantum reserves no
+    // granularity the tier can observe), and the ceiling is everything
+    // beyond one cap window (a reserve that ate into the pool's
+    // reservation would leave pool > ceiling, making the two guarantees
+    // fight each other).  reserveMb itself remains the operator's
+    // config input (module param), legal under the law.  An aperture so
+    // small that the bounds collide falls closed on the bar1 <=
+    // reserve refusal below, exactly as before.
+    pool = _nvGpuOpsDynBar1PolicyCap(pRemoteGpu);
+    if (reserve < RM_PAGE_SIZE_2M)
+    {
+        reserve = RM_PAGE_SIZE_2M;
+    }
+    if ((bar1Size > pool) && (reserve > (bar1Size - pool)))
+    {
+        reserve = bar1Size - pool;
+    }
 
     // Use subtraction only after proving the operands are ordered.  This
     // rejects an oversized map and overflow without wrapping the budget.
@@ -4034,7 +4135,6 @@ _nvGpuOpsDynBar1BudgetCheck(OBJGPU *pRemoteGpu, NvU32 accessorInst,
     }
 
     ceiling = bar1Size - reserve;
-    pool = bar1Size >> DYNBAR1_DEMAND_POOL_SHIFT;
     if (pool > ceiling)
         pool = ceiling;
     if (!bDemand && (pool < ceiling))
@@ -5004,7 +5104,8 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
                     goto out;
                 }
             }
-            if (pMap->slidesSinceService >= DYNBAR1_SLIDE_BUDGET)
+            if (pMap->slidesSinceService >=
+                _nvGpuOpsDynBar1SlideBudget(pRemoteGpu))
             {
                 // Refuse WITHOUT evict info: UVM's M2 law latches any demand
                 // failure that carries no slide protocol (demand_failed ->
@@ -5017,7 +5118,8 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
                           "0x%llx+0x%llx); latching\n",
                           pMap->mappingGpuInstance,
                           gpuGetInstance(pRemoteGpu), hDupMemory,
-                          DYNBAR1_SLIDE_BUDGET, offset, size,
+                          _nvGpuOpsDynBar1SlideBudget(pRemoteGpu),
+                          offset, size,
                           pMap->winStart, pMap->winLen);
                 status = NV_ERR_INSUFFICIENT_RESOURCES;
                 goto out;
@@ -5173,7 +5275,8 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
     // extends forward from the wavefront, so concurrent accesses sharing a
     // forward band never slide; tail-clamped churn at the allocation end
     // stays bounded progress (boot-43: 508 slides, full 3 GB sweep in
-    // 442 ms).  Whatever churn remains is capped by DYNBAR1_SLIDE_BUDGET.
+    // 442 ms).  Whatever churn remains is capped by the derived slide
+    // budget.
     // size == 0 means "to the end" (mirrors the gate's normalization).
     if (offset >= allocSize)
     {
@@ -5311,13 +5414,15 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
     if (((status == NV_ERR_INSUFFICIENT_RESOURCES) ||
          (status == NV_ERR_NO_MEMORY)) && !bEvictCommit)
     {
-        if (pMap->slidesSinceService >= DYNBAR1_SLIDE_BUDGET)
+        if (pMap->slidesSinceService >=
+            _nvGpuOpsDynBar1SlideBudget(pRemoteGpu))
         {
             NV_PRINTF(LEVEL_ERROR,
                       "DEMANDWIN: GPU%u->GPU%u hMem 0x%x steal budget %u "
                       "exhausted at request 0x%llx+0x%llx; latching\n",
                       pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
-                      hDupMemory, DYNBAR1_SLIDE_BUDGET, offset, size);
+                      hDupMemory, _nvGpuOpsDynBar1SlideBudget(pRemoteGpu),
+                      offset, size);
             goto out;
         }
 
@@ -6758,7 +6863,6 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
     NvBool dynBar1Mapped = NV_FALSE;
     NvBool bDynBar1Unwindowed = NV_FALSE;
     NvU64  dynBar1PolicyCap = 0;
-    NvU32  dynBar1WindowMaxMB = 0;
     NvU32  dynBar1DemandWindow = 0;
     NvU64  dynBar1WinOff = 0;
     NvU64  dynBar1WinLen = 0;
@@ -7025,47 +7129,13 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         // touches) keep real windows.  0/unset = disabled = the strict
         // requirement-6 budget of boot-31.
         //
-        // M13 (UVM doctrine: sizes are DERIVED from the aperture and live
-        // pressure, never hardcoded per era - cf. uvm_perf_dynamic_threshold
-        // recomputing from free/total): the policy cap is now a function of
-        // the owner's live BAR1, and RMDynBar1WindowMaxMB is demoted from a
-        // cap to a working-set HINT clamped at HALF the aperture (two full
-        // cap-windows must always fit before the M8.7 fair-share engine,
-        // which every establish already sees, engages).  hint == 0 is no
-        // longer "the raw BAR1 cap" - it is AUTO: one third of the aperture,
-        // the safe equal share of three accessor groups (the demand tier's
-        // historic tenant count).  A BAR1 era change - an 8 G regression
-        // from a BIOS reset, a card swap, or a failed rebar boot included -
-        // re-tunes the whole demand tier with zero manifest edits: the eager
-        // boundary, the slide sizing (maxWinLen), and the M12 grow target
-        // are all functions of bar1Size now.  With M10.2 demotion and M12
-        // grow in place, auto is the safe default; the strict boot-31
-        // requirement-6 semantics of the old 0 value are obsolete.
+        // M13: the demand-tier policy cap is DERIVED from the owner's live
+        // BAR1 with RMDynBar1WindowMaxMB as a working-set HINT - the full
+        // law and derivation live in _nvGpuOpsDynBar1PolicyCap(), which
+        // BudgetCheck also consults for the demand pool (M14: the pool is
+        // exactly one cap window).
         //
-        {
-            NvU64 bar1 = kbusGetPciBarSize(
-                         GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1);
-
-            (void) osReadRegistryDword(pAdjustedMemDesc->pGpu,
-                                       NV_REG_STR_RM_DYN_BAR1_WINDOW_MAX_MB,
-                                       &dynBar1WindowMaxMB);
-            if (dynBar1WindowMaxMB == 0)
-            {
-                dynBar1PolicyCap = bar1 / 3;
-            }
-            else
-            {
-                dynBar1PolicyCap = (NvU64)dynBar1WindowMaxMB << 20;
-                if (dynBar1PolicyCap > (bar1 / 2))
-                {
-                    dynBar1PolicyCap = bar1 / 2;
-                }
-            }
-            if (dynBar1PolicyCap < RM_PAGE_SIZE_2M)
-            {
-                dynBar1PolicyCap = RM_PAGE_SIZE_2M;
-            }
-        }
+        dynBar1PolicyCap = _nvGpuOpsDynBar1PolicyCap(pAdjustedMemDesc->pGpu);
 
         // M5: a record created in demand mode (over-cap, or under-cap
         // demoted by aperture exhaustion below) routes by RECORD, not by

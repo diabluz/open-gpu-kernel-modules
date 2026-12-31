@@ -1810,9 +1810,42 @@ static bool nv_rebar_side_mem_healthy(struct pci_dev *br)
     return !m.bad;
 }
 
+/*
+ * Top of one PCI domain's MMIO universe: the highest end among the
+ * firmware-provided host bridge windows (EFI/ACPI truth, not a config
+ * read).  Every legitimately placed resource lives inside that
+ * universe, so a size beyond its top can only be the known mid-rescan
+ * config garble.  Returns 0 when no live truth resolves - callers must
+ * then abstain from filtering (never reject what cannot be disproved).
+ */
+static u64 nv_rebar_domain_ap_top(unsigned int domain)
+{
+    struct pci_dev *bridge = pci_get_domain_bus_and_slot(domain, 0, 0);
+    struct pci_host_bridge *hb;
+    struct resource_entry *w;
+    u64 top = 0;
+
+    if (bridge == NULL)
+        return 0;
+    hb = pci_find_host_bridge(bridge->bus);
+    if (hb != NULL) {
+        resource_list_for_each_entry(w, &hb->windows) {
+            struct resource *wr = w->res;
+
+            if (!(wr->flags & IORESOURCE_MEM))
+                continue;
+            if (wr->end > top)
+                top = wr->end;
+        }
+    }
+    pci_dev_put(bridge);
+    return top;
+}
+
 static void nv_rebar_collect_occupied(unsigned int domain)
 {
     struct pci_dev *dev = NULL;
+    u64 ap_top = nv_rebar_domain_ap_top(domain);
     int i;
 
     g_nv_rebar_nocc = 0;
@@ -1845,9 +1878,17 @@ static void nv_rebar_collect_occupied(unsigned int domain)
              * such record makes find_gap believe the aperture ends at
              * its start and refuse every candidate - which is how
              * arm47c's takeover "found no placeable gap" beside 240G of
-             * empty chain.  No legitimate resource here exceeds the
-             * 256G host aperture. */
-            if (resource_size(r) > SZ_512G)
+             * empty chain.  M14: the plausibility bound is the domain's
+             * live MMIO top (firmware host bridge windows), replacing
+             * the literal 512G that only paraphrased "this box's 256G
+             * host aperture" - no legitimate resource is larger than
+             * every MMIO window firmware set aside.  With no firmware
+             * truth, filter NOTHING: an accepted garble merely starves
+             * the gap search (a safe refusal), while dropping a
+             * legitimate record lets the packer place a window over
+             * live root devices - the alias crash above.
+             */
+            if ((ap_top != 0) && (resource_size(r) > ap_top + 1))
                 continue;
             /* Window-slot test WITHOUT the WINDOW flag (see
              * nv_rebar_win_overlaps): a kernel-reassigned bridge
@@ -2704,12 +2745,37 @@ static u64 nv_rebar_rom_need(const struct pci_dev *dev, bool pref)
  * intermittently answers config reads mid-rescan with garbled values
  * (attempt #16's 48M non-pow2 BAR1; #21's 114 TB mem demand, from a
  * single poisoned BAR, which then drove a false "doesn't fit" into
- * the teardown path and cost the whole subtree).  Nothing legitimate
- * on this hardware is non-power-of-two, under 4K, or over 16G.
+ * the teardown path and cost the whole subtree).  The power-of-two
+ * and 4K-floor rules are PCIe spec invariants and stay literal.
+ * The upper bound used to be a hardcoded 16G ("nothing legitimate
+ * on this hardware is over 16G") - the same era-provincialism this
+ * filter exists to catch: a legitimate 32G+ BAR1 on larger silicon
+ * would read as corruption and drive the exact false "no space"
+ * teardown #21 cost a subtree.  Derive the ceiling from live fabric
+ * truth instead: every BAR on this device's side must land inside
+ * ONE host-bridge window, so a size above the widest such window can
+ * not be assigned anywhere in this system - such a read is garbled
+ * or describes an impossible device, and must not enter demand
+ * arithmetic either way.  The host bridge windows are firmware
+ * truth (not config reads), already the trusted aperture source in
+ * nv_rebar_host_aperture().  With no aperture resolvable there is
+ * no live truth to invoke: the filter must not reject what it
+ * cannot disprove, so fall back to spec rules only - the pre-filter
+ * status quo - rather than starve window sizing by rejecting real
+ * BARs.
  */
-static bool nv_rebar_sz_ok(u64 sz)
+static bool nv_rebar_sz_ok(struct pci_dev *dev, u64 sz, bool pref)
 {
-    return (sz >= SZ_4K) && (sz <= SZ_16G) && is_power_of_2(sz);
+    struct resource *ap;
+
+    if ((sz < SZ_4K) || !is_power_of_2(sz))
+        return false;
+
+    ap = (dev != NULL) ? nv_rebar_host_aperture(dev, pref, NULL) : NULL;
+    if (ap == NULL)
+        return true;
+
+    return sz <= resource_size(ap);
 }
 
 static u64 nv_rebar_side_demand(struct pci_bus *bus, bool pref,
@@ -2757,7 +2823,8 @@ static u64 nv_rebar_side_demand(struct pci_bus *bus, bool pref,
                 u64 sz = (i == NV_GPU_BAR1) ? want : pp->bar_sz[i];
                 bool is_pref = (i == NV_GPU_BAR1) || (i == 3);
 
-                if ((sz == 0) || (is_pref != pref) || !nv_rebar_sz_ok(sz))
+                if ((sz == 0) || (is_pref != pref) ||
+                    !nv_rebar_sz_ok(dev, sz, is_pref))
                     continue;
                 need += ALIGN(sz, SZ_1M);
                 if ((sz > *max_align) && (sz <= (256ULL * SZ_1M)))
@@ -2779,7 +2846,7 @@ static u64 nv_rebar_side_demand(struct pci_bus *bus, bool pref,
                     continue;
                 if ((bool)(r->flags & IORESOURCE_PREFETCH) != pref)
                     continue;
-                if (!nv_rebar_sz_ok(sz))
+                if (!nv_rebar_sz_ok(dev, sz, pref))
                     continue;
                 need += ALIGN(sz, SZ_1M);
             }
@@ -2975,7 +3042,8 @@ static int nv_rebar_ep_sizes(struct pci_dev *dev, bool pref,
             u64 sz = (i == NV_GPU_BAR1) ? want : pp->bar_sz[i];
             bool is_pref = (i == NV_GPU_BAR1) || (i == 3);
 
-            if ((sz == 0) || (is_pref != pref) || !nv_rebar_sz_ok(sz))
+            if ((sz == 0) || (is_pref != pref) ||
+                !nv_rebar_sz_ok(dev, sz, is_pref))
                 continue;
             if (n < cap)
                 szs[n++] = sz;
@@ -2991,7 +3059,7 @@ static int nv_rebar_ep_sizes(struct pci_dev *dev, bool pref,
                 continue;
             if ((bool)(r->flags & IORESOURCE_PREFETCH) != pref)
                 continue;
-            if (!nv_rebar_sz_ok(sz))
+            if (!nv_rebar_sz_ok(dev, sz, pref))
                 continue;
             if (n < cap)
                 szs[n++] = sz;
@@ -3661,7 +3729,7 @@ static int nv_rebar_repack_side(struct pci_dev *gpu, struct pci_dev *root,
     static struct nv_rebar_pack_ent ents[NV_REBAR_MAX_ENTS];
     static struct nv_rebar_oldwin ows[NV_REBAR_MAX_ENTS];
     u64 need, align = SZ_1M, cur, lo, hi, extent_lo;
-    struct resource *rootw;
+    struct resource *rootw, *ap;
     bool fits_now;
     int ridx, ret, nent = 0, nold = 0, i;
 
@@ -3693,10 +3761,22 @@ static int nv_rebar_repack_side(struct pci_dev *gpu, struct pci_dev *root,
     need = nv_rebar_side_demand(bus, pref, plan, nplan, &align, 0);
     if (need == 0)
         return 0;
-    if (need > SZ_64G) {
+    /* M14: impossible demand is measured against the live fabric, not
+     * the literal 64G (another era's "surely nothing legit is that
+     * big"): every repacked window must fit this domain's aperture, so
+     * demand beyond the WIDEST firmware window on this side can not be
+     * placed by definition - it is the garbled-BAR class (#21's 114 TB
+     * from one poisoned read) and must not enter packer arithmetic.
+     * With no resolvable aperture, abstain: garbled demand then dies
+     * at the gap search's "no placeable gap" refusal instead, which is
+     * the same outcome minus the informative print.
+     */
+    ap = nv_rebar_host_aperture(gpu, pref, NULL);
+    if ((ap != NULL) && (need > resource_size(ap))) {
         nv_printf(NV_DBG_ERRORS,
-            "NVRM: rebar: %s %s demand %llx impossible - geometry input garbled, refusing repack.\n",
-            pci_name(gpu), pref ? "pref" : "mem", need);
+            "NVRM: rebar: %s %s demand %llx exceeds aperture 0x%llx - geometry input garbled, refusing repack.\n",
+            pci_name(gpu), pref ? "pref" : "mem", need,
+            (u64)resource_size(ap));
         return -EIO;
     }
 
