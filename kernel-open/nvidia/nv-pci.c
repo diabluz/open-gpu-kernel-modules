@@ -574,6 +574,7 @@ static void nv_rebar_manifest_arm_disable(const struct pci_dev *dev)
 }
 
 static u64 nv_rebar_derived_target(struct pci_dev *self);
+static u64 nv_rebar_fabric_ceiling(struct pci_dev *self);
 
 static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
 #if defined(NV_PCI_REBAR_GET_POSSIBLE_SIZES_PRESENT)
@@ -647,8 +648,8 @@ static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
     if (target_found) {
         limit_bytes = (u64)target_mb * 1024 * 1024;
     } else {
-        /* M15 #1: no typed target - derive one from the live aperture
-         * budget instead of falling through to "largest supported". */
+        /* M15 #1: no typed target - derive one from the measured fabric
+         * ceiling instead of falling through to "largest supported". */
         u64 der = nv_rebar_derived_target(pci_dev);
 
         if (der != 0) {
@@ -657,6 +658,30 @@ static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
                 "NVRM: rebar: %s derived BAR1 target %lluM (live aperture budget)\n",
                 pci_name(pci_dev), der >> 20);
         }
+    }
+
+    /*
+     * M15 #6: the measured fabric ceiling CAPS the limit (see
+     * nv_rebar_fabric_ceiling for the two regimes).  The typed or
+     * derived target is the DESIRABLE size; where the fabric says
+     * less, the scan below picks the largest supported size under
+     * the capped limit - a graceful step-down, never a forced
+     * intermediate size, never a failed resize.  A ceiling of 0 is
+     * "fabric unknown" = no cap: the live-certed typed path.
+     */
+    {
+        u64 ceil = nv_rebar_fabric_ceiling(pci_dev);
+
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: fabric-ceiling: %s ceiling %lluM limit %lluM would-cap=%s\n",
+            pci_name(pci_dev), ceil >> 20,
+            (limit_bytes == ~(u64)0) ? (u64)0 : (limit_bytes >> 20),
+            ((ceil != 0) && (limit_bytes != ~(u64)0) &&
+             (ceil < limit_bytes)) ? "yes" : "no");
+
+        if ((ceil != 0) && ((limit_bytes == ~(u64)0) ||
+                            (ceil < limit_bytes)))
+            limit_bytes = ceil;
     }
 
     if (NVreg_ResizableBarMaxMB != 0)
@@ -2444,88 +2469,228 @@ static struct resource *nv_rebar_host_aperture(struct pci_dev *br, bool pref,
 }
 
 /*
- * M15 #1: derive a GPU's BAR1 growth target from live platform truth so
- * no manifest has to type sizes (and a box with no manifest at all still
- * reaches a sane geometry).  Two physical budgets share the GPU's host
- * prefetchable aperture: the 64-bit BARs of every present NVIDIA display
- * GPU, and the peer windows plus growth headroom that the demand-P2P
- * machinery maps into the same window.  Rule:
+ * M15 #5: the fabric ceiling - what the GPU's own root port window can
+ * actually afford.  The boot-B incident proved the host-bridge window is
+ * the OUTER WALL, not the budget: everything below a root port must tile
+ * inside THAT port's programmed prefetch window (this box: 256G host
+ * window, 128G root-port window, and the certified era is exactly half
+ * of the root window in BARs - 4x16G - with peers, growth headroom and
+ * alignment living in the other half).
  *
- *   target = largest ReBAR-supported size <= min(ap_free, span / 2) / ngpu
+ * Measured rule (M15 #6: two regimes of one half-window law, see the
+ * tail of this function - R/(2n) where the port window is meaningfully
+ * programmed, falling back to the host-aperture share H/(2n) on a cold
+ * BIOS whose port window only sizes the firmware BARs):
  *
- * ap_free = aperture span minus the live 64-bit BAR bytes (BAR1 + BAR3)
- * of every present NVIDIA display GPU in the domain (self included at
- * its current size; live resource lengths only - config is not probed
- * here because sibling functions may be mid-probe or in D3 amnesia, an
- * undercount is capped by the span/2 term, and an overcount only ever
- * shrinks a growth request, never one that shrinks a BAR).
- * The span/2 term is the aperture-slack law this box has always lived
- * by: BARs claim at most half the window, the demand tier needs the
- * other half.  ngpu counts present GPUs, armed or not - the honest
- * worst case for a shared budget.  At ngpu = 1 the rule degrades to
- * "largest supported size", which is exactly NVIDIA's own unconfigured
- * default.
+ *   ceiling = R / (2 * n)
  *
- * Growth-only stays the callers' discipline (each compares against the
- * current ctrl exactly as it already did for manifest targets).  The
- * per-device ResizableBarTargetMB key remains the human override, and
- * NVreg_ResizableBarMaxMB caps whatever this returns.  Returns 0 when
- * nothing is derivable: no live aperture, no ReBAR caps, or an
- * overcommitted window - which means "nothing typed, nothing derived"
- * and the BAR is left exactly as firmware left it.
+ *   R = the prefetch window of the highest bridge under the host bridge
+ *       on this GPU's chain (root-side PEX port), read LIVE from config
+ *       space (boot-49: the kernel dev->resource view of bus-00 bridges
+ *       is phase-dependent) and clamped into the host bridge's 64-bit
+ *       aperture (garbage window contents then fail closed instead of
+ *       inflating the budget).
+ *   n = NVIDIA display-class GPUs present inside R's bus range - the
+ *       GPUs actually sharing that budget, found by bus topology, not
+ *       by BAR placement (placement is what we are deciding).
+ *   The /2 is this campaign's aperture-slack law with 20+ boots of
+ *   empirical pedigree: BARs claim at most half the window; the kernel's
+ *   window-repack fragility (the boot-4/5/19 aliasing family) is why the
+ *   other half is never spent.
+ *
+ * Returns 0 when no ceiling is measurable (no bridge chain, no live
+ * window): callers treat that as "fabric unknown" and keep whatever the
+ * typed target says - the fallback direction that has been live-certed
+ * all campaign, never a guessed number.
  */
-static u64 nv_rebar_derived_target(struct pci_dev *self)
+static u64 nv_rebar_fabric_ceiling(struct pci_dev *self)
 {
-    struct resource *ap;
-    struct pci_dev *g = NULL;
-    u64 span, used = 0, budget;
-    unsigned long sizes;
-    int n = 0, exp;
+	struct pci_dev *rootbr = NULL, *g = NULL;
+	struct pci_bus *bus;
+	u64 span, cap, hspan, wlo, whi;
+	u8 sbb, sub;
+	int n = 0;
 
-    ap = nv_rebar_host_aperture(self, true, NULL);
-    if (ap == NULL)
-        return 0;
-    span = (u64)resource_size(ap);
-    if (span < SZ_4G)
-        return 0;
+	for (bus = self->bus; bus != NULL; ) {
+		struct pci_dev *br = bus->self;
 
-    while ((g = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, g)) != NULL) {
-        if ((g->class >> 16) != PCI_BASE_CLASS_DISPLAY ||
-            pci_domain_nr(g->bus) != pci_domain_nr(self->bus))
-            continue;   /* pci_get_device drops the previous reference */
-        n++;
-        used += (u64)pci_resource_len(g, NV_GPU_BAR1) +
-                (u64)pci_resource_len(g, 3);
-    }
-    if (n == 0 || used >= span)
-        return 0;
+		if (br == NULL)
+			break;
+		rootbr = br;   /* last bridge before the host bridge */
+		bus = br->bus;
+	}
+	if (rootbr == NULL)
+		return 0;   /* device sits on the host bus: no window to budget */
 
-    budget = span - used;
-    if (span / 2 < budget)
-        budget = span / 2;
-    do_div(budget, n);
+	/*
+	 * Boot-49 evidence: the kernel's dev->resource view of a bus-00
+	 * root port is phase-dependent (empty at module init, repopulated
+	 * with the GROWN window after the takeover's repack, empty again
+	 * later).  Config space is what the hardware decodes and what the
+	 * placement domain actually is: read the bridge prefetch window
+	 * registers directly.
+	 */
+	{
+		u16 pref, pref_limit;
+		u32 base_hi, limit_hi;
 
-    sizes = pci_rebar_get_possible_sizes(self, NV_GPU_BAR1);
-    if (sizes == 0)
-        return 0;
-    for (exp = fls64(sizes) - 1; exp >= 0; exp--) {
-        if (test_bit(exp, &sizes) &&
-            pci_rebar_size_to_bytes(exp) <= budget)
-            return pci_rebar_size_to_bytes(exp);
-    }
-    return 0;
+		if (pci_read_config_word(rootbr, PCI_PREF_MEMORY_BASE, &pref) ||
+		    pci_read_config_word(rootbr, PCI_PREF_MEMORY_LIMIT,
+					 &pref_limit) ||
+		    pci_read_config_dword(rootbr, PCI_PREF_BASE_UPPER32,
+					  &base_hi) ||
+		    pci_read_config_dword(rootbr, PCI_PREF_LIMIT_UPPER32,
+					  &limit_hi))
+			return 0;   /* config unreadable: fabric unknown */
+
+		if ((pref_limit & PCI_PREF_RANGE_MASK) <
+		    (pref & PCI_PREF_RANGE_MASK))
+			return 0;   /* window disabled */
+
+		/*
+		 * No 64-bit type-bit guard: boot-49 caught this firmware
+		 * programming the root-port window with 32-bit type bits
+		 * while the UPPER32 registers hold the real above-4G
+		 * address (lspci labels the 128G/261G window [32-bit]).
+		 * What the registers decode IS the placement domain; the
+		 * host-aperture intersection below is the real guard -
+		 * garbage upper registers produce no host overlap and
+		 * fail closed, whereas a type field would false-negative
+		 * on demonstrably sloppy firmware.
+		 */
+		wlo = (((u64)(pref & PCI_PREF_RANGE_MASK) << 16) |
+		       ((u64)base_hi << 32));
+		whi = (((u64)(pref_limit & PCI_PREF_RANGE_MASK) << 16) |
+		       ((u64)limit_hi << 32)) | 0xfffff;
+	}
+
+	/*
+	 * Host bridge's 64-bit aperture H (kernel host-bridge window
+	 * list - the one resource view that never lies, per the
+	 * boot-49 phase-dependence note above), and the port window
+	 * clamped into it (garbage upper registers -> no overlap ->
+	 * fail closed).
+	 */
+	{
+		struct resource portw;
+		struct resource *hap;
+
+		memset(&portw, 0, sizeof(portw));
+		portw.start = wlo;
+		portw.end = whi;
+		portw.flags = IORESOURCE_MEM | IORESOURCE_PREFETCH;
+		hap = nv_rebar_host_aperture(rootbr, true, &portw);
+		if (hap == NULL)
+			return 0;   /* host domains unknown */
+		hspan = (u64)(hap->end - hap->start) + 1;
+		if (hspan < SZ_4G)
+			return 0;
+		if ((u64)hap->start > wlo)
+			wlo = (u64)hap->start;
+		if ((u64)hap->end < whi)
+			whi = (u64)hap->end;
+		if (whi < wlo)
+			return 0;   /* no host overlap: unmeasurable */
+		span = whi - wlo + 1;
+	}
+
+	pci_read_config_byte(rootbr, PCI_SECONDARY_BUS, &sbb);
+	pci_read_config_byte(rootbr, PCI_SUBORDINATE_BUS, &sub);
+
+	while ((g = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, g)) != NULL) {
+		if ((g->class >> 16) != PCI_BASE_CLASS_DISPLAY ||
+		    pci_domain_nr(g->bus) != pci_domain_nr(self->bus))
+			continue;   /* pci_get_device drops the previous reference */
+		if (g->bus->number >= sbb && g->bus->number <= sub)
+			n++;
+	}
+	if (n == 0)
+		n = 1;   /* self must count even if enumeration raced */
+
+	/*
+	 * M15 #6: one half-window law, two measurement regimes.
+	 *
+	 * H/(2n) is the platform-maximum per-row share: the root port
+	 * window is itself growable, but only inside the host aperture,
+	 * and the half-window slack rule (boots 4/5/19 aliasing family;
+	 * boot-B spent its entire root window on BARs) is platform law.
+	 *
+	 * Where the root port window is ALREADY programmed to a
+	 * meaningful size (steady state, warm rebinds), R/(2n) is the
+	 * budget the fabric declares right now and it governs: it
+	 * measures boot-B's 32G asks illegal against the era window
+	 * (16411M here) and caps a future over-typed target without
+	 * ever asking the takeover for surgery.
+	 *
+	 * On a cold BIOS the port window is sized for the firmware BARs
+	 * (boot-51: ~1.9G with the 64M-BAR baseline) - a starting
+	 * condition, not a budget: the takeover grows it (certified
+	 * boot-50/51 rebuilt canonical 4x16G from exactly that state).
+	 * Governing cold-init by R would step a healthy 16G era down to
+	 * a few hundred MB, so the ceiling falls back to the H share
+	 * and the typed target passes untouched.
+	 */
+	cap = hspan / (2 * (u64)n);   /* platform max */
+	if (span >= SZ_4G) {
+		u64 now = span / (2 * (u64)n);
+
+		if (now < cap)
+			cap = now;
+	}
+	return cap;
 }
 
 /*
- * M15 #1: BOOT-28 established that nv_rebar_pure_grow_mb is only the
- * enable switch for the zero-link-event growth route (rows always grow
- * to their own target).  With targets now derivable, the switch must
- * open on derivation too: a box with no typed numbers still gets PURE
- * GROWTH instead of the legacy removal route.
+ * M15 #5 (rewritten M15 #1): the derived growth target is now simply the
+ * largest size this GPU's ReBAR table supports that fits under the
+ * fabric ceiling - the R/(2n) rule above replaces the boot-B formula,
+ * which divided the 256G host window by 2 and demanded 32G per card
+ * inside a 128G root port (boot-B wreckage; the ceiling recomputes that
+ * request as illegal by construction).  Returns 0 when nothing is
+ * derivable: nothing typed + nothing derived = firmware's BAR stays.
  */
-static bool nv_rebar_pure_growth_open(struct pci_dev *dev)
+static u64 nv_rebar_derived_target(struct pci_dev *self)
 {
-    return nv_rebar_pure_grow_mb != 0 || nv_rebar_derived_target(dev) != 0;
+	u64 ceiling = nv_rebar_fabric_ceiling(self);
+	unsigned long sizes;
+	int exp;
+
+	if (ceiling == 0)
+		return 0;
+
+	sizes = pci_rebar_get_possible_sizes(self, NV_GPU_BAR1);
+	if (sizes == 0)
+		return 0;
+	for (exp = fls64(sizes) - 1; exp >= 0; exp--) {
+		if (test_bit(exp, &sizes) &&
+		    pci_rebar_size_to_bytes(exp) <= ceiling)
+			return pci_rebar_size_to_bytes(exp);
+	}
+	return 0;
+}
+
+/*
+ * M15 #1 (BOOT-28) corrected by M15 #5b: this gate selects the zero-link-
+ * event growth route (rows grow to their own target; no bridge leaves the
+ * tree).  The BOOT-28 opening condition "knob || derivable" quietly
+ * assumed derivation was the only target source.  Boot-49 proved the
+ * coupling fatal: the operator had typed a global target driving every
+ * row, the honest M15 #5 ceiling legitimately measured 0 (kernel
+ * resource view of the root port empty at that phase), the gate CLOSED,
+ * the two-endpoint 02:08 pair lost its pure-growth route, and the row
+ * failed closed at 64M boot geometry while the single-endpoint branches
+ * grew fine.  The boot-45/46/48 era had this gate open all along - not
+ * because a derivation existed (it was bogus), but because a target
+ * existed.  The honest term is the ROW's own authoritative target: the
+ * planner only creates plan entries for rows with a typed or derived
+ * target (the !found / der == 0 continues in row planning), so a
+ * nonzero row target always means growth has somewhere lawful to go.
+ * Removal-as-last-resort below consequently stays exactly as unreachable
+ * as it has been through the entire M15 era.
+ */
+static bool nv_rebar_pure_growth_open(u64 row_target_bytes)
+{
+    return nv_rebar_pure_grow_mb != 0 || row_target_bytes != 0;
 }
 
 /*
@@ -6904,14 +7069,16 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
              *       config-only window writes (no bridge leaves the
              *       tree);
              *   (c) removal remains only when pure growth is open for
-             *       neither reason (knob 0 and nothing derivable):
+             *       neither reason (knob 0 and no row target; planned
+             *       rows always carry one, so this leg stands exactly as
+             *       unreachable as it has been all M15 era):
              *       boot-19 law stands, a deferred row without a
              *       growth route must not silently fail closed where
              *       demolition would have serviced it.
              */
             if (nv_rebar_inplace_single(plan, i))
                 continue;
-            if (nv_rebar_pure_growth_open(plan[i].dev)) {
+            if (nv_rebar_pure_growth_open(pci_rebar_size_to_bytes(plan[i].size_exp))) {
                 plan[i].deferred = true;
                 nv_printf(NV_DBG_ERRORS,
                     "NVRM: rebar: branch-grow: %s single endpoint: deferred to PURE GROWTH first (branch %s stays intact - removal retired for this row).\n",
@@ -6939,7 +7106,7 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
     for (i = 0; i < nplan; i++) {
         if (!plan[i].deferred || plan[i].pg_done)
             continue;
-        if (!nv_rebar_pure_growth_open(plan[i].dev))
+        if (!nv_rebar_pure_growth_open(pci_rebar_size_to_bytes(plan[i].size_exp)))
             continue;
         plan[i].pure_grow = true;
         /* BOOT-28 (M11-b): grow to the ROW TARGET, not the knob
@@ -7670,6 +7837,30 @@ static void nv_resize_bars_before_bind(void)
             nv_printf(NV_DBG_ERRORS,
                 "NVRM: rebar: %s row target derived %uM (live aperture budget)\n",
                 pci_name(dev), target_mb);
+        }
+
+        /*
+         * M15 #6 (planner view): the ceiling caps the ROW TARGET, the
+         * same graceful step-down as the probe-time consumer (the
+         * want_exp scan below then selects the largest supported size
+         * under it).  A smaller planned BAR is the conservative
+         * direction of placement, so capping rows cannot create the
+         * aliasing class it is meant to prevent.
+         */
+        {
+            u64 ceil = nv_rebar_fabric_ceiling(dev);
+
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: fabric-ceiling: %s row ceiling %lluM target %uM would-cap=%s\n",
+                pci_name(dev), ceil >> 20, target_mb,
+                ((ceil != 0) && ((u64)target_mb << 20) > ceil)
+                    ? "yes" : "no");
+
+            if ((ceil != 0) && (((u64)target_mb << 20) > ceil)) {
+                target_mb = (u32)(ceil >> 20);
+                if (target_mb == 0)
+                    continue;   /* below every plannable size */
+            }
         }
 
         sizes = pci_rebar_get_possible_sizes(dev, NV_GPU_BAR1);
