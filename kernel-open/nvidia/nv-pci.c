@@ -847,6 +847,8 @@ struct nv_rebar_plan {
                                    * the no-link-event pref growth */
     bool           pg_done;       /* branch already grew (or unwound):
                                    * sibling rows must not retry */
+    bool           pg_tried;      /* span-first pre-pass already made
+                                   * this row's one grow attempt */
     int            size_exp;
     bool           need_program;   // ctrl differs from target (else: repair-only)
     u16            saved_cmd;
@@ -4228,8 +4230,108 @@ struct nv_pg_ep {
     resource_size_t r3s, r3e, r3f;
     resource_size_t ros, roe, rof;
     u64 nb1, nb3, nrom;
+    /*
+     * SR-IOV VF BAR cluster (boot-28, the 0d deadlock): the kernel
+     * enumerates a PF's VF BARs in the PF's own resource array (the
+     * el10 6.12 box carries them at slots 7/9/11 = VF BAR0/2/4), and
+     * the coverage rule scans that array - so a window move that only
+     * parks BAR1/BAR3/ROM deadlocks forever on the Blackwells' 256M
+     * VF BAR2 sitting mid-window (boot-4 post-mortem: every pure-grow
+     * attempt on a Blackwell leg refused "would uncover ... 256M
+     * pref").  VF BARs must park and travel with their PF.  Legal to
+     * touch only while VF Enable is off (gated at membership).
+     * Indexed by member, vfn = VF BAR number (0/2/4).
+     */
+    u8 vfn[3];              /* VF BAR number: record slot 7 + vfn   */
+    u16 vfreg[3];           /* absolute config reg offset of VF BAR */
+    resource_size_t avs[3], ave[3], avf[3];   /* boot record        */
+    u32 avlo[3], avhi[3];   /* saved VF BAR register pair           */
+    u64 vfoff[3];           /* block offset, decided at plan time   */
+    u64 nvf[3];             /* new base = nb1 + vfoff               */
+    int nvf_bar;            /* cluster members                      */
     int st;                 /* 0 orig, 1 parked, 2 placed */
 };
+
+/*
+ * The kernel's PF resource-array slot for VF BAR n (n = 0/2/4):
+ * the SR-IOV extension slots mirror the standard BAR layout, so
+ * VF BAR n lives at slot NV_PG_VF_RES_SLOT + n.  Capture verifies
+ * each record against its config register and refuses rather than
+ * acting on a wrong assumption.
+ */
+#define NV_PG_VF_RES_SLOT 7
+
+/*
+ * Capture the endpoint's relocatable VF BAR cluster, fail-closed.
+ * Relocatable = present in the PF resource array, prefetchable, and
+ * placed above 4G (a sub-4G VF BAR routes through the memory window,
+ * which pure-grow never touches, and must be left alone).  Requires
+ * no bound driver and VF Enable clear: with VFs live the BAR registers
+ * are untouchable and there is nothing to gain - the row fails closed.
+ */
+static int nv_pg_vf_capture(struct nv_pg_ep *ep)
+{
+    struct pci_dev *g = ep->gpu;
+    int sriov, vf;
+
+    ep->nvf_bar = 0;
+    sriov = pci_find_ext_capability(g, PCI_EXT_CAP_ID_SRIOV);
+    if (sriov == 0)
+        return 0;           /* no cap (Ada): nothing to park */
+    if (g->driver != NULL) {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: pure-grow: %s (SR-IOV PF) has a bound driver - refused.\n",
+            pci_name(g));
+        return -1;
+    }
+    {
+        u32 cv = 0;
+
+        pci_read_config_dword(g, sriov + PCI_SRIOV_CTRL, &cv);
+        if (cv & PCI_SRIOV_CTRL_VFE) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s has VFs enabled - refused.\n",
+                pci_name(g));
+            return -1;
+        }
+    }
+    for (vf = 0; vf < PCI_STD_NUM_BARS; vf += 2) {
+        struct resource *r = &g->resource[NV_PG_VF_RES_SLOT + vf];
+        u16 reg = (u16)(sriov + PCI_SRIOV_BAR + 4 * vf);
+        u32 lo = 0, hi = 0;
+        u64 base;
+
+        pci_read_config_dword(g, reg, &lo);
+        pci_read_config_dword(g, reg + 4, &hi);
+        base = (u64)hi << 32 | (lo & PCI_BASE_ADDRESS_MEM_MASK);
+        if (resource_size(r) == 0 || (r->flags & IORESOURCE_UNSET) ||
+            !(r->flags & IORESOURCE_PREFETCH) || base < SZ_4G)
+            continue;       /* absent, unset, or mem-side: not ours */
+        if ((lo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) !=
+            PCI_BASE_ADDRESS_MEM_TYPE_64) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s VF BAR%d is 32-bit above 4G - refused.\n",
+                pci_name(g), vf);
+            return -1;
+        }
+        if (base != (u64)r->start) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s VF BAR%d reg/record mismatch (%llx vs %pa) - refused.\n",
+                pci_name(g), vf, base, &r->start);
+            return -1;
+        }
+        if (ep->nvf_bar >= 3) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s has more than three VF BARs - refused.\n",
+                pci_name(g));
+            return -1;
+        }
+        ep->vfn[ep->nvf_bar] = (u8)vf;
+        ep->vfreg[ep->nvf_bar] = reg;
+        ep->nvf_bar++;
+    }
+    return 0;
+}
 
 struct nv_pg_win {
     struct pci_dev *br;
@@ -4247,6 +4349,7 @@ static void nv_pg_park_ep(struct nv_pg_ep *e)
 {
     struct pci_dev *g = e->gpu;
     struct resource *r;
+    int m;
 
     pci_cfg_access_lock(g);
     pci_read_config_word(g, PCI_COMMAND, &e->cmd);
@@ -4270,6 +4373,14 @@ static void nv_pg_park_ep(struct nv_pg_ep *e)
     /* a disabled ROM is not ours: it stays in the mem-side cluster */
     if (e->rom_placed)
         pci_write_config_dword(g, PCI_ROM_ADDRESS, 0);
+    /* VF BARs travel with their PF: save regs, zero them (VF Enable
+     * is off - capture guaranteed it - so the pair is writable). */
+    for (m = 0; m < e->nvf_bar; m++) {
+        pci_read_config_dword(g, e->vfreg[m], &e->avlo[m]);
+        pci_read_config_dword(g, e->vfreg[m] + 4, &e->avhi[m]);
+        pci_write_config_dword(g, e->vfreg[m], 0);
+        pci_write_config_dword(g, e->vfreg[m] + 4, 0);
+    }
     pci_cfg_access_unlock(g);
 
     r = &g->resource[NV_GPU_BAR1];
@@ -4293,9 +4404,18 @@ static void nv_pg_park_ep(struct nv_pg_ep *e)
             release_resource(r);
         r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
     }
+    /* park the VF BAR records too: the coverage rule reads this array
+     * and a zeroed record decodes nothing. */
+    for (m = 0; m < e->nvf_bar; m++) {
+        r = &g->resource[NV_PG_VF_RES_SLOT + e->vfn[m]];
+        e->avs[m] = r->start; e->ave[m] = r->end; e->avf[m] = r->flags;
+        if (r->parent)
+            release_resource(r);
+        r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+    }
     nv_printf(NV_DBG_ERRORS,
-        "NVRM: rebar: pure-grow: %s parked (BAR1 [%llx-%llx] cmd %04x).\n",
-        pci_name(g), (u64)e->r1s, (u64)e->r1e, e->cmd);
+        "NVRM: rebar: pure-grow: %s parked (BAR1 [%llx-%llx] VF %d cmd %04x).\n",
+        pci_name(g), (u64)e->r1s, (u64)e->r1e, e->nvf_bar, e->cmd);
     e->st = 1;
 }
 
@@ -4303,6 +4423,7 @@ static void nv_pg_restore_ep(struct nv_pg_ep *e, struct resource *win)
 {
     struct pci_dev *g = e->gpu;
     struct resource *r;
+    int m;
 
     /* ctrl FIRST: the saved BAR regs are sized for the boot ctrl. */
     if (e->coff >= 0) {
@@ -4317,6 +4438,10 @@ static void nv_pg_restore_ep(struct nv_pg_ep *e, struct resource *win)
     pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 16, e->bar3_hi);
     if (e->rom_placed)
         pci_write_config_dword(g, PCI_ROM_ADDRESS, e->rom);
+    for (m = 0; m < e->nvf_bar; m++) {
+        pci_write_config_dword(g, e->vfreg[m], e->avlo[m]);
+        pci_write_config_dword(g, e->vfreg[m] + 4, e->avhi[m]);
+    }
     pci_write_config_word(g, PCI_COMMAND, e->cmd);
     pci_cfg_access_unlock(g);
 
@@ -4334,9 +4459,17 @@ static void nv_pg_restore_ep(struct nv_pg_ep *e, struct resource *win)
         if (win)
             insert_resource(win, r);
     }
+    /* VF BAR records home to the (restored) boot window: same
+     * boot-address discipline as the BARs above. */
+    for (m = 0; m < e->nvf_bar; m++) {
+        r = &g->resource[NV_PG_VF_RES_SLOT + e->vfn[m]];
+        r->start = e->avs[m]; r->end = e->ave[m]; r->flags = e->avf[m];
+        if (win && r->start)
+            insert_resource(win, r);
+    }
     nv_printf(NV_DBG_ERRORS,
-        "NVRM: rebar: pure-grow: %s restored to boot geometry.\n",
-        pci_name(g));
+        "NVRM: rebar: pure-grow: %s restored to boot geometry (VF %d).\n",
+        pci_name(g), e->nvf_bar);
     e->st = 0;
 }
 
@@ -4346,7 +4479,7 @@ static void nv_pg_place_ep(struct nv_pg_ep *e, u64 target,
     struct pci_dev *g = e->gpu;
     struct resource *r;
     u32 lo, hi, ctrl;
-    int off;
+    int off, m;
 
     off = nv_rebar_find_bar1_ctrl(g);
     if (off < 0) {
@@ -4380,6 +4513,13 @@ static void nv_pg_place_ep(struct nv_pg_ep *e, u64 target,
     if (e->rom_placed)
         pci_write_config_dword(g, PCI_ROM_ADDRESS,
                                (u32)e->nrom | (e->rom & 1u));
+    /* VF BARs follow their PF into the block (plan-time offsets). */
+    for (m = 0; m < e->nvf_bar; m++) {
+        e->nvf[m] = e->nb1 + e->vfoff[m];
+        pci_write_config_dword(g, e->vfreg[m], (u32)e->nvf[m]);
+        pci_write_config_dword(g, e->vfreg[m] + 4,
+                               (u32)(e->nvf[m] >> 32));
+    }
     pci_read_config_dword(g, PCI_BASE_ADDRESS_0 + 4, &lo);
     pci_read_config_dword(g, PCI_BASE_ADDRESS_0 + 8, &hi);
     pci_write_config_word(g, PCI_COMMAND, e->cmd);
@@ -4424,10 +4564,33 @@ static void nv_pg_place_ep(struct nv_pg_ep *e, u64 target,
             return;
         }
     }
+    for (m = 0; m < e->nvf_bar; m++) {
+        u32 vlo = 0, vhi = 0;
+
+        pci_read_config_dword(g, e->vfreg[m], &vlo);
+        pci_read_config_dword(g, e->vfreg[m] + 4, &vhi);
+        if (((u64)vhi << 32 | (vlo & 0xfffffff0u)) != e->nvf[m]) {
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: pure-grow: %s VF BAR%d readback %08x:%08x != %llx - refusing.\n",
+                pci_name(g), e->vfn[m], vhi, vlo, e->nvf[m]);
+            *bad = 1;
+            return;
+        }
+        r = &g->resource[NV_PG_VF_RES_SLOT + e->vfn[m]];
+        r->start = (resource_size_t)e->nvf[m];
+        r->end = (resource_size_t)(e->nvf[m] +
+                                   (u64)(e->ave[m] - e->avs[m]));
+        r->flags &= ~IORESOURCE_UNSET;
+        if (insert_resource(win, r) != 0) {
+            r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
+            *bad = 1;
+            return;
+        }
+    }
     nv_printf(NV_DBG_ERRORS,
-        "NVRM: rebar: pure-grow: %s placed BAR1 [%llx-%llx] BAR3 [%llx-%llx].\n",
+        "NVRM: rebar: pure-grow: %s placed BAR1 [%llx-%llx] BAR3 [%llx-%llx] VF %d.\n",
         pci_name(g), e->nb1, e->nb1 + target - 1, e->nb3,
-        e->nb3 + (u64)(e->r3e - e->r3s));
+        e->nb3 + (u64)(e->r3e - e->r3s), e->nvf_bar);
     e->st = 2;
 }
 
@@ -4435,7 +4598,7 @@ static void nv_pg_place_ep(struct nv_pg_ep *e, u64 target,
 static void nv_pg_unwind(struct nv_pg_ep *eps, int nq,
                          struct nv_pg_win *ws, int nw, u64 target)
 {
-    int j, k;
+    int j, k, m;
 
     for (k = nq - 1; k >= 0; k--) {
         if (eps[k].st == 2) {
@@ -4450,6 +4613,10 @@ static void nv_pg_unwind(struct nv_pg_ep *eps, int nq,
             pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 12, 0);
             pci_write_config_dword(g, PCI_BASE_ADDRESS_0 + 16, 0);
             pci_write_config_dword(g, PCI_ROM_ADDRESS, 0);
+            for (m = 0; m < eps[k].nvf_bar; m++) {
+                pci_write_config_dword(g, eps[k].vfreg[m], 0);
+                pci_write_config_dword(g, eps[k].vfreg[m] + 4, 0);
+            }
             pci_cfg_access_unlock(g);
             {
                 struct resource *r = &g->resource[NV_GPU_BAR1];
@@ -4463,6 +4630,14 @@ static void nv_pg_unwind(struct nv_pg_ep *eps, int nq,
                 r->start = 0; r->end = 0; r->flags |= IORESOURCE_UNSET;
                 if (eps[k].rom_placed) {
                     r = &g->resource[PCI_ROM_RESOURCE];
+                    if (r->parent)
+                        release_resource(r);
+                    r->start = 0; r->end = 0;
+                    r->flags |= IORESOURCE_UNSET;
+                }
+                for (m = 0; m < eps[k].nvf_bar; m++) {
+                    r = &g->resource[NV_PG_VF_RES_SLOT +
+                                     eps[k].vfn[m]];
                     if (r->parent)
                         release_resource(r);
                     r->start = 0; r->end = 0;
@@ -4519,6 +4694,115 @@ static void nv_pg_unwind(struct nv_pg_ep *eps, int nq,
         "NVRM: rebar: pure-grow: UNWOUND to boot geometry (config-only); rows fail closed.\n");
 }
 
+/*
+ * BOOT-29 (M11-b2, the fabric-escalation law): boot-29 proved both
+ * halves.  Removal count hit ZERO and the config-only routes took
+ * every branch - then pure-grow starved because THIS boot's BIOS
+ * had cached last boot's fail-closed 64M ctrl reverts in NVRAM and
+ * enumerated the whole fabric at 64M geometry: the RP/USP prefetch
+ * windows came up 92M wide, the pass's own rescan rewrote the
+ * planner's takeover back to that BIOS truth, and grow_pure -
+ * correctly forbidden to touch windows above its branch DSP - found
+ * "no 17G block free under [92M]" and failed four rows closed.
+ * grow_pure's DSP-parent window is where the branch must live, so
+ * when it is too small there is exactly one lawful remedy: EXTEND
+ * the shared ancestor windows (USP, root port) - never move or
+ * shrink them.  That is safe here by construction: every endpoint
+ * on the fabric is unbound at module-init time, the growth direction
+ * keeps every descendant window and placed BAR covered at every
+ * intermediate register write, the precedent is boot-25's proven
+ * root-port growth, and nv_rebar_win_feasible independently enforces
+ * the coverage rule + lateral aliasing law on every write.  The new
+ * envelope per ancestor is the current window widened to the nearest
+ * foreign occupancy on each side inside the host aperture (foreign =
+ * the occupancy list minus our excluded chain; windows nested under
+ * the bridge are contained and constrain nothing).  If any ancestor
+ * cannot extend lawfully, refuse: rows fail closed exactly as
+ * before, the escalation can only ever ADD room.
+ */
+static int nv_rebar_fabric_extend(struct pci_dev *dsp, u64 need)
+{
+    struct pci_dev *anc[NV_REBAR_MAX_CHAIN];
+    struct pci_dev *br;
+    struct resource *parent = NULL;
+    int n = 0, i, j;
+
+    for (br = dsp->bus->self; br != NULL; br = br->bus->self) {
+        if (n >= NV_REBAR_MAX_CHAIN)
+            return -1;
+        anc[n++] = br;
+        if (br->bus->parent == NULL)
+            break;
+    }
+    /* walk top-down: a child window may only widen inside its
+     * parent's ALREADY widened window */
+    for (i = n - 1; i >= 0; i--) {
+        struct resource *hap, *w;
+        u64 cs, ce, lo_lim, hi_lim, ns, ne;
+        int idx;
+
+        br = anc[i];
+        idx = nv_rebar_win_idx(br, true);
+        if (idx < 0)
+            return -1;
+        w = &br->resource[idx];
+        if (resource_size(w) >= need) {   /* already roomy: chain through */
+            parent = w;
+            continue;
+        }
+        if ((w->flags & IORESOURCE_UNSET) || resource_size(w) == 0)
+            return -1;        /* no honest record to widen */
+        hap = nv_rebar_host_aperture(br, true, w);
+        if (hap == NULL)
+            return -1;
+        cs = (u64)w->start;
+        ce = (u64)w->end;
+        lo_lim = (u64)hap->start;
+        hi_lim = (u64)hap->end;
+        if (cs >= SZ_4G && lo_lim < SZ_4G)
+            lo_lim = SZ_4G;   /* never drag 64-bit space down */
+        for (j = 0; j < g_nv_rebar_nocc; j++) {
+            u64 os = g_nv_rebar_occs[j].s;
+            u64 oe = g_nv_rebar_occs[j].e;
+
+            if (oe < cs) {
+                if (oe + 1 > lo_lim)
+                    lo_lim = oe + 1;
+            } else if (os > ce) {
+                if (os - 1 < hi_lim)
+                    hi_lim = os - 1;
+            } else if (os >= cs && oe > ce) {
+                if (os - 1 < hi_lim)
+                    hi_lim = os - 1;
+            } else if (oe <= ce && os < cs) {
+                if (oe + 1 > lo_lim)
+                    lo_lim = oe + 1;
+            }
+            /* fully contained: already covered, constrains nothing */
+        }
+        ns = ALIGN(lo_lim, (u64)SZ_1M);
+        ne = hi_lim & ~((u64)SZ_1M - 1);
+        if (parent != NULL) {
+            if ((u64)parent->start > ns)
+                ns = (u64)parent->start;
+            if ((u64)parent->end < ne)
+                ne = (u64)parent->end;
+        }
+        if (ns > cs || ne < ce || ne - ns + 1 < need)
+            return -1;        /* cannot cover, or gains nothing */
+        if (nv_rebar_set_win(br, idx, ns, ne,
+                             parent == NULL ? hap : parent, true) != 0)
+            return -1;
+        /* set_win updated the resource record; re-derive w's new
+         * range (pwin in the caller points at exactly these records) */
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: pure-grow: fabric escalation: %s pref window extended [%llx-%llx] -> [%llx-%llx] (extension-only, descendants stay covered, need %llx).\n",
+            pci_name(br), cs, ce, ns, ne, need);
+        parent = w;
+    }
+    return 0;
+}
+
 static int nv_rebar_grow_pure(struct nv_rebar_plan *plan, int nplan,
                               int i, struct pci_dev **fresh)
 {
@@ -4526,7 +4810,7 @@ static int nv_rebar_grow_pure(struct nv_rebar_plan *plan, int nplan,
     struct nv_pg_win ws[NV_REBAR_MAX_CHAIN];
     struct pci_dev *dsp, *anc, *g;
     int nq = 0, nw = 0, j, k, m, rc = -1, bad = 0, dom;
-    u64 target, fp, span, b0, wbase, wend, tmp;
+    u64 target, fp, span, b0, wbase, wend;
     struct resource *pwin;
     int pidx;
 
@@ -4571,6 +4855,10 @@ static int nv_rebar_grow_pure(struct nv_rebar_plan *plan, int nplan,
         nv_rebar_wake(g);
         eps[nq].gpu = g;
         eps[nq].row = k;
+        if (nv_pg_vf_capture(&eps[nq]) != 0) {
+            pci_dev_put(dsp);
+            return -1;
+        }
         /* Aux footprint must be known BEFORE layout: park has not run
          * yet, read the same resource records it will save.  ROM only
          * counts when ENABLED in the register: a disabled 32-bit ROM
@@ -4597,9 +4885,18 @@ static int nv_rebar_grow_pure(struct nv_rebar_plan *plan, int nplan,
             return -1;
         }
     }
-    if (nq < 2) {
+    /*
+     * BOOT-28 (M11-b law 2b): the original refusal demanded two
+     * planned endpoints per branch ("a lone endpoint is what the
+     * staged path is for") - that is precisely what routed every
+     * single-GPU leg to the removal storm.  The layout math here is
+     * nq-generic (span = (nq-1)*stride + block) and the chain-
+     * exclusion law protects siblings regardless of nq, so a lone
+     * endpoint is legal; only an empty branch is not.
+     */
+    if (nq < 1) {
         nv_printf(NV_DBG_ERRORS,
-            "NVRM: rebar: pure-grow: fewer than two branch members - refused.\n");
+            "NVRM: rebar: pure-grow: no plan members on this branch - refused.\n");
         pci_dev_put(dsp);
         return -1;
     }
@@ -4657,19 +4954,56 @@ static int nv_rebar_grow_pure(struct nv_rebar_plan *plan, int nplan,
     pwin = &dsp->bus->self->resource[pidx];
 
     /* layout: target-aligned blocks, aux (BAR3+ROM+slack) after each */
+    /*
+     * Aux footprint (boot-28, VF-aware): BAR3 + ROM + each endpoint's
+     * VF BAR cluster.  Block layout is [BAR1: target][BAR3][ROM slot],
+     * then the VF cluster at size-aligned offsets - the cluster MUST
+     * start beyond the target aperture (first cut counted offsets from
+     * the block start and parked the Blackwell VF BAR2 inside the PF's
+     * own BAR1 span: inert while VFs are disabled, but a lie that
+     * would decode-conflict the moment anyone enabled SR-IOV).
+     * nb1 is always target-aligned (gap base and stride both are) and
+     * every cluster member is a power of two at most target, so these
+     * plan-time block offsets are exactly aligned in hardware.  fp
+     * grows to the next power of two that holds the worst endpoint's
+     * aux past the aperture.
+     */
     fp = SZ_64M;
     for (k = 0; k < nq; k++) {
-        tmp = (u64)(eps[k].r3e - eps[k].r3s) + 1;
-        if (eps[k].r3s == 0)
-            tmp = 0;
-        if (eps[k].rom_placed)
-            tmp += (u64)(eps[k].roe - eps[k].ros) + 1;
-        if (tmp > fp - SZ_1M) {
-            nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: pure-grow: %s aux footprint %llx too large - refused.\n",
-                pci_name(eps[k].gpu), tmp);
-            pci_dev_put(dsp);
-            return -1;
+        u64 cur = target;
+        int mm;
+
+        if (eps[k].r3s != 0)
+            cur += (u64)(eps[k].r3e - eps[k].r3s) + 1;
+        if (eps[k].rom_placed && cur < target + SZ_64M)
+            cur = target + SZ_64M;   /* the nrom = nb3 + SZ_32M slot */
+        for (mm = 0; mm < eps[k].nvf_bar; mm++) {
+            struct resource *vr =
+                &eps[k].gpu->resource[NV_PG_VF_RES_SLOT +
+                                      eps[k].vfn[mm]];
+            u64 vs = (u64)(vr->end - vr->start) + 1;
+
+            if (vs > target) {
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: pure-grow: %s VF BAR%d (%llx) exceeds target %llx - refused.\n",
+                    pci_name(eps[k].gpu), eps[k].vfn[mm], vs, target);
+                pci_dev_put(dsp);
+                return -1;
+            }
+            cur = ALIGN(cur, vs);
+            eps[k].vfoff[mm] = cur;
+            cur += vs;
+        }
+        cur -= target;
+        if (cur > fp) {
+            fp = roundup_pow_of_two(cur);
+            if (fp > SZ_2G) {
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: pure-grow: %s aux footprint %llx too large - refused.\n",
+                    pci_name(eps[k].gpu), cur);
+                pci_dev_put(dsp);
+                return -1;
+            }
         }
     }
     span = (u64)(nq - 1) * ALIGN(target + fp, target) + target + fp;
@@ -4719,6 +5053,15 @@ static int nv_rebar_grow_pure(struct nv_rebar_plan *plan, int nplan,
     nv_rebar_collect_occupied(dom);
     b0 = nv_rebar_find_gap((u64)pwin->start, (u64)pwin->end, span,
                            target);
+    if (b0 == 0) {
+        /* M11-b2: the branch itself cannot be fed from its parent
+         * window - lawfully widen the shared fabric windows above it
+         * (extension-only) and search again.  pwin aliases the
+         * widened record set_win just committed. */
+        if (nv_rebar_fabric_extend(dsp, span) == 0)
+            b0 = nv_rebar_find_gap((u64)pwin->start, (u64)pwin->end,
+                                   span, target);
+    }
     if (b0 == 0) {
         nv_printf(NV_DBG_ERRORS,
             "NVRM: rebar: pure-grow: no %llx block free under %pR - refused, rows fail closed.\n",
@@ -4912,6 +5255,72 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
     if (nrepair > 0) {
         pci_lock_rescan_remove();
 
+        /*
+         * BOOT-30 (bin-packing law): branch growth attempts run
+         * BIGGEST-DEMAND-FIRST.  Boot-30 did the arithmetic against
+         * us: a two-GPU 16G branch needs a 49G span (the stride is
+         * a target-multiple, so ANY aux past the block doubles the
+         * stride), and the escalated 128G fabric window held no
+         * 16G-aligned 49G gap left once the two single-GPU rows had
+         * taken their slots in plan order - the pair starved 4G
+         * short of the envelope's foreign-occupancy cap.  Placing
+         * the hardest geometry first is the deterministic packing
+         * law; a refusal unwinds config-only and cannot disturb a
+         * later attempt.  Whatever this pass leaves undone falls to
+         * the main loop below, which skips pg_done branches and
+         * never re-attempts a pg_tried row: exactly one attempt per
+         * branch either way.
+         */
+        {
+            int guard = 0;
+
+            while (guard++ < nplan) {
+                int best = -1;
+                int j2;
+                u64 best_key = 0;
+
+                for (i = 0; i < nplan; i++) {
+                    u64 t, key;
+                    int nq = 0;
+
+                    if (!needs_repair[i] || !plan[i].deferred ||
+                        !plan[i].pure_grow || plan[i].pg_done ||
+                        plan[i].pg_tried || !plan[i].dsp_valid)
+                        continue;
+                    for (j2 = 0; j2 < nplan; j2++)
+                        if (plan[j2].pure_grow && !plan[j2].pg_done &&
+                            plan[j2].dsp_valid &&
+                            plan[j2].dsp_bus == plan[i].dsp_bus &&
+                            plan[j2].dsp_devfn == plan[i].dsp_devfn)
+                            nq++;
+                    /* upper-bound span with aux of SZ_2G: the aux of
+                     * a branch is always < target, so this key orders
+                     * any two branches that exist on this fabric */
+                    t = pci_rebar_size_to_bytes(plan[i].size_exp);
+                    key = (u64)(nq - 1) * ALIGN(t + SZ_2G, t) +
+                          t + SZ_2G;
+                    if (best < 0 || key > best_key) {
+                        best = i;
+                        best_key = key;
+                    }
+                }
+                if (best < 0)
+                    break;
+                /* one attempt per BRANCH: refusal is deterministic
+                 * geometry, the sibling row would repeat it exactly */
+                for (j2 = 0; j2 < nplan; j2++)
+                    if (plan[j2].pure_grow && plan[j2].dsp_valid &&
+                        plan[j2].dsp_bus == plan[best].dsp_bus &&
+                        plan[j2].dsp_devfn == plan[best].dsp_devfn)
+                        plan[j2].pg_tried = true;
+                if (nv_rebar_grow_pure(plan, nplan, best, fresh) != 0 &&
+                    fresh[best] != NULL)
+                    nv_printf(NV_DBG_ERRORS,
+                        "NVRM: rebar: %s pure growth refused at attempt head (span-first order): its branch fails closed.\n",
+                        pci_name(fresh[best]));
+            }
+        }
+
         for (i = 0; i < nplan; i++) {
             struct nv_rebar_ep ep;
             u64 want;
@@ -4989,7 +5398,7 @@ static bool nv_rebar_verify_and_repair(struct nv_rebar_plan *plan, int nplan,
                  * config-only and the row then fails closed exactly
                  * as the pure-wave law requires. */
                 if (plan[i].deferred && !nv_rebar_deferred_repack) {
-                    if (plan[i].pure_grow &&
+                    if (plan[i].pure_grow && !plan[i].pg_tried &&
                         nv_rebar_grow_pure(plan, nplan, i, fresh) == 0)
                         continue;
                     if (fresh[i] != NULL)
@@ -5933,6 +6342,286 @@ static int nv_rebar_subtree_display_count(struct pci_dev *br)
     return n;
 }
 
+/*
+ * BOOT-28 (blind-spot law 1): Before deciding to tear down a branch
+ * to place a single-endpoint target, prove the device cannot land in
+ * the branch's windows right now.  The old selector handed EVERY
+ * single-endpoint branch to the removal storm without asking what
+ * was already busy behind those windows; the storm then risked the
+ * links and burned hundreds of seconds doing what could have been a
+ * handful of config writes.  This attempt is strictly local: no
+ * window writes, no chain moves, no link events - BAR1 resizes onto
+ * an aligned slot inside ALL the chain's existing windows (their
+ * intersection is the search space) and every other decoder of the
+ * device (header BARs, ROM, SR-IOV VF BAR cluster) stays at its boot
+ * address.  Overlap is judged from the CONFIG registers - not the
+ * kernel records - because the BIOS map lottery leaves records and
+ * hardware free to disagree.  On refusal the row takes the removal
+ * path unchanged: this attempt can spare a branch, never strand a
+ * row.  Call context: branch_grow's removal-set builder, display
+ * count of the branch is 1, no driver is bound anywhere (module
+ * init), and nothing else has been touched under this bus.
+ */
+static bool nv_rebar_inplace_clash_cfg(struct pci_dev *d, u64 s, u64 e,
+                                       bool skip_bar1)
+{
+    int rb;
+
+    for (rb = 0; rb < PCI_STD_NUM_BARS; rb++) {
+        u32 lo32 = 0, hi32 = 0;
+        u64 bs, be;
+
+        if (skip_bar1 && rb == NV_GPU_BAR1)
+            continue;
+        pci_read_config_dword(d, PCI_BASE_ADDRESS_0 + 4 * rb, &lo32);
+        if (lo32 == 0 || lo32 == 0xffffffffu || (lo32 & 0x1))
+            continue;       /* absent or I/O: cannot clash above 4G */
+        bs = lo32 & PCI_BASE_ADDRESS_MEM_MASK;
+        if (((lo32 >> 1) & 0x3) == 0x2 && rb + 1 < PCI_STD_NUM_BARS) {
+            pci_read_config_dword(d, PCI_BASE_ADDRESS_0 + 4 * (rb + 1),
+                                  &hi32);
+            bs |= (u64)hi32 << 32;
+        }
+        if (resource_size(&d->resource[rb]) == 0)
+            continue;       /* size unknown: nothing to clash with */
+        be = bs + (u64)resource_size(&d->resource[rb]) - 1;
+        if (bs < e + 1 && be >= s)
+            return true;
+    }
+    /* ROM BAR decodes only while enabled */
+    {
+        u32 rom = 0;
+
+        pci_read_config_dword(d, PCI_ROM_ADDRESS, &rom);
+        if ((rom & 0x1) && (rom & PCI_ROM_ADDRESS_MASK)) {
+            u64 bs = (u64)(rom & PCI_ROM_ADDRESS_MASK);
+            u64 sz = (u64)resource_size(&d->resource[PCI_ROM_RESOURCE]);
+
+            if (sz != 0 && bs < e + 1 && bs + sz - 1 >= s)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool nv_rebar_inplace_vf_clash(struct pci_dev *d, u64 s, u64 e,
+                                      bool *refuse)
+{
+    int cap = pci_find_ext_capability(d, PCI_EXT_CAP_ID_SRIOV);
+    int vf;
+    u16 ctrl = 0;
+
+    if (cap == 0)
+        return false;
+    pci_read_config_word(d, cap + PCI_SRIOV_CTRL, &ctrl);
+    if (ctrl & PCI_SRIOV_CTRL_VFE) {
+        *refuse = true;     /* VFs alive: hands off the whole attempt */
+        return true;
+    }
+    for (vf = 0; vf < PCI_STD_NUM_BARS; vf += 2) {
+        u32 lo32 = 0, hi32 = 0;
+        u64 bs;
+        struct resource *r = &d->resource[NV_PG_VF_RES_SLOT + vf];
+
+        pci_read_config_dword(d, cap + PCI_SRIOV_BAR + 4 * vf, &lo32);
+        pci_read_config_dword(d, cap + PCI_SRIOV_BAR + 4 * vf + 4, &hi32);
+        if (lo32 == 0 || lo32 == 0xffffffffu)
+            continue;
+        bs = ((u64)hi32 << 32) | (lo32 & PCI_BASE_ADDRESS_MEM_MASK);
+        if (resource_size(r) == 0) {
+            if (bs >= SZ_4G) {
+                *refuse = true;   /* decoding VF BAR the kernel does
+                                   * not know: cannot certify a slot */
+                return true;
+            }
+            continue;             /* mem-side: cannot clash here */
+        }
+        if (bs < e + 1 &&
+            bs + (u64)resource_size(r) - 1 >= s)
+            return true;
+    }
+    return false;
+}
+
+static bool nv_rebar_inplace_single(struct nv_rebar_plan *plan, int i)
+{
+    struct pci_dev *dev = plan[i].dev;
+    struct pci_dev *imbr = dev->bus->self;
+    struct pci_dev *anc, *other;
+    u64 target = pci_rebar_size_to_bytes(plan[i].size_exp);
+    u64 lo, hi, cand, best = 0;
+    struct resource *win, *r1;
+    struct resource *r1p;
+    u16 cmd = 0;
+    u32 olo = 0, ohi = 0, octrl = 0, nctrl = 0, lo2 = 0, hi2 = 0;
+    resource_size_t r1s, r1e, r1f;
+    bool refuse = false;
+    int idx, coff;
+
+    if (imbr == NULL || target == 0)
+        return false;
+    idx = nv_rebar_win_idx(imbr, true);
+    if (idx < 0)
+        return false;
+    win = &imbr->resource[idx];
+    if (resource_size(win) == 0 || (win->flags & IORESOURCE_UNSET))
+        return false;
+
+    /* intersection of every chain window up to bus 0: no window
+     * write happens, so the slot must ALREADY be legal everywhere */
+    lo = (u64)win->start;
+    hi = (u64)win->end;
+    for (anc = imbr->bus->self; anc != NULL; anc = anc->bus->self) {
+        int ai = nv_rebar_win_idx(anc, true);
+        struct resource *aw;
+
+        if (ai < 0)
+            return false;
+        aw = &anc->resource[ai];
+        if (resource_size(aw) == 0 || (aw->flags & IORESOURCE_UNSET))
+            return false;
+        if ((u64)aw->start > lo)
+            lo = (u64)aw->start;
+        if ((u64)aw->end < hi)
+            hi = (u64)aw->end;
+        if (anc->bus->parent == NULL)
+            break;          /* passed bus 0 (head bridge included) */
+    }
+    if (hi < lo || hi - lo + 1 < target)
+        return false;
+
+    /* first target-aligned slot the whole chain holds and that
+     * nothing (this device's own aux decoders, VF cluster, ROM,
+     * sibling functions) clashes with.  Bounded walk: this runs at
+     * module init on the config path; a slot that is not found
+     * within 64 aligned candidates is geometry for the growth
+     * routes, not a needle to hunt here. */
+    {
+        unsigned int tries = 0;
+
+    for (cand = ALIGN(lo, target); cand + target - 1 <= hi;
+         cand += target) {
+        bool bad = false;
+
+        if (nv_rebar_inplace_clash_cfg(dev, cand, cand + target - 1, true))
+            bad = true;
+        else if (nv_rebar_inplace_vf_clash(dev, cand, cand + target - 1,
+                                           &refuse))
+            bad = true;
+        if (!bad) {
+            list_for_each_entry(other, &imbr->subordinate->devices,
+                                bus_list) {
+                if (other == dev || pci_is_bridge(other))
+                    continue;
+                if (nv_rebar_inplace_clash_cfg(other, cand,
+                                               cand + target - 1, false)) {
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        if (!bad) {
+            best = cand;
+            break;
+        }
+        if (refuse)
+            return false;
+        if (++tries > 64)
+            break;
+    }
+    }
+    if (best == 0)
+        return false;
+
+    coff = nv_rebar_find_bar1_ctrl(dev);
+    if (coff < 0)
+        return false;
+    r1 = &dev->resource[NV_GPU_BAR1];
+    r1s = r1->start; r1e = r1->end; r1f = r1->flags;
+    r1p = r1->parent;
+
+    nv_printf(NV_DBG_ERRORS,
+        "NVRM: rebar: branch-grow: %s IN-PLACE resize %lldM -> %llx within chain [%llx-%llx] (windows untouched, aux kept) - branch spared from removal.\n",
+        pci_name(dev), target >> 20, best, lo, hi);
+
+    /* ctrl first, MEM off, exactly the proven park/place order */
+    pci_cfg_access_lock(dev);
+    pci_read_config_word(dev, PCI_COMMAND, &cmd);
+    pci_write_config_word(dev, PCI_COMMAND,
+                          cmd & ~(u16)(PCI_COMMAND_MEMORY |
+                                       PCI_COMMAND_IO));
+    pci_read_config_dword(dev, PCI_BASE_ADDRESS_0 + 4, &olo);
+    pci_read_config_dword(dev, PCI_BASE_ADDRESS_0 + 8, &ohi);
+    pci_read_config_dword(dev, coff, &octrl);
+    pci_write_config_dword(dev, coff,
+                           (octrl & ~(u32)0x3f00) |
+                           ((u32)plan[i].size_exp << 8));
+    pci_read_config_dword(dev, coff, &nctrl);
+    pci_cfg_access_unlock(dev);
+    if (((nctrl >> 8) & 0x3f) != (u32)plan[i].size_exp) {
+        pci_cfg_access_lock(dev);
+        pci_write_config_dword(dev, coff, octrl);
+        pci_write_config_word(dev, PCI_COMMAND, cmd);
+        pci_cfg_access_unlock(dev);
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: branch-grow: %s in-place ctrl resize refused - row falls through to the next route.\n",
+            pci_name(dev));
+        return false;
+    }
+    msleep(20);         /* resize propagation before BAR programming */
+
+    pci_cfg_access_lock(dev);
+    pci_write_config_dword(dev, PCI_BASE_ADDRESS_0 + 4,
+                           (u32)best | (olo & 0xfu));
+    pci_write_config_dword(dev, PCI_BASE_ADDRESS_0 + 8,
+                           (u32)(best >> 32));
+    pci_read_config_dword(dev, PCI_BASE_ADDRESS_0 + 4, &lo2);
+    pci_read_config_dword(dev, PCI_BASE_ADDRESS_0 + 8, &hi2);
+    if (((u64)hi2 << 32 | (lo2 & 0xfffffff0u)) != best) {
+        pci_write_config_dword(dev, PCI_BASE_ADDRESS_0 + 4, olo);
+        pci_write_config_dword(dev, PCI_BASE_ADDRESS_0 + 8, ohi);
+        pci_write_config_word(dev, PCI_COMMAND, cmd);
+        pci_cfg_access_unlock(dev);
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: branch-grow: %s in-place BAR readback %08x:%08x != %llx - row falls through to the next route.\n",
+            pci_name(dev), hi2, lo2, best);
+        return false;
+    }
+    pci_write_config_word(dev, PCI_COMMAND, cmd);
+    pci_cfg_access_unlock(dev);
+
+    /* kernel bookkeeping: home the BAR1 record under the (unchanged)
+     * window it already decodes through */
+    if (r1->parent)
+        release_resource(r1);
+    r1->start = (resource_size_t)best;
+    r1->end = (resource_size_t)(best + target - 1);
+    r1->flags &= ~IORESOURCE_UNSET;
+    if (insert_resource(win, r1) != 0) {
+        pci_cfg_access_lock(dev);
+        pci_write_config_word(dev, PCI_COMMAND,
+                              cmd & ~(u16)(PCI_COMMAND_MEMORY |
+                                            PCI_COMMAND_IO));
+        pci_write_config_dword(dev, PCI_BASE_ADDRESS_0 + 4, olo);
+        pci_write_config_dword(dev, PCI_BASE_ADDRESS_0 + 8, ohi);
+        pci_write_config_word(dev, PCI_COMMAND, cmd);
+        pci_cfg_access_unlock(dev);
+        r1->start = r1s; r1->end = r1e; r1->flags = r1f;
+        if (r1s && r1p)
+            insert_resource(r1p, r1);
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: branch-grow: %s in-place record insert refused - row falls through to the next route.\n",
+            pci_name(dev));
+        return false;
+    }
+
+    nv_rebar_pin_bar1(dev);
+    plan[i].deferred = true;
+    plan[i].pg_done = true;     /* verify loop skips; demand model
+                                 * charges the placed footprint */
+    return true;
+}
+
 static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
 {
     struct pci_dev *rp, *head;
@@ -6023,6 +6712,33 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
                     pci_name(plan[i].dev), pci_name(dsp_i));
                 continue;
             }
+            /*
+             * BOOT-28 (M11-b law 2 - grow before remove): a single-
+             * endpoint branch used to go straight onto the removal
+             * set, paying SBR + link roulette + minutes of blind
+             * waits for what config writes can do directly.  Route:
+             *   (a) IN-PLACE: resize where the chain's existing
+             *       windows already have a clean slot (branch fully
+             *       untouched);
+             *   (b) PURE GROWTH: defer the row like a multi-endpoint
+             *       branch - verify_and_repair grows the branch with
+             *       config-only window writes (no bridge leaves the
+             *       tree);
+             *   (c) removal remains only when pure growth is
+             *       disabled outright (knob 0): boot-19 law stands,
+             *       a deferred row without a growth route must not
+             *       silently fail closed where demolition would
+             *       have serviced it.
+             */
+            if (nv_rebar_inplace_single(plan, i))
+                continue;
+            if (nv_rebar_pure_grow_mb != 0) {
+                plan[i].deferred = true;
+                nv_printf(NV_DBG_ERRORS,
+                    "NVRM: rebar: branch-grow: %s single endpoint: deferred to PURE GROWTH first (branch %s stays intact - removal retired for this row).\n",
+                    pci_name(plan[i].dev), pci_name(dsp_i));
+                continue;
+            }
             if (ndsp == NV_REBAR_MAX_CHAIN) {
                 nv_printf(NV_DBG_ERRORS,
                     "NVRM: rebar: branch-grow declined: too many branches.\n");
@@ -6043,15 +6759,21 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
      */
     if (nv_rebar_pure_grow_mb != 0) {
         for (i = 0; i < nplan; i++) {
-            if (!plan[i].deferred)
+            if (!plan[i].deferred || plan[i].pg_done)
                 continue;
             plan[i].pure_grow = true;
-            /* plan size_exp convention = MB-based ReBAR ctrl exponent
-             * (8192M = 13): order_base_2 of the MiB VALUE, not bytes. */
-            plan[i].size_exp = (int)order_base_2((u64)nv_rebar_pure_grow_mb);
+            /* BOOT-28 (M11-b): grow to the ROW TARGET, not the knob
+             * size.  The old clobber to order_base_2(knob) existed
+             * because pre-M10 geometry made the manifest target
+             * unreachable for a full cascade; gate12 compares ctrl to
+             * the MANIFEST exponent, so anything but the row target
+             * fails the binding gate.  size_exp already carries the
+             * MB-based ctrl exponent (8192M = 13).  The knob remains
+             * as the enable switch for the whole route. */
             nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: branch-grow: %s selected for PURE GROWTH to %u MB (zero link events).\n",
-                pci_name(plan[i].dev), nv_rebar_pure_grow_mb);
+                "NVRM: rebar: branch-grow: %s selected for PURE GROWTH to %lluM (row target, zero link events).\n",
+                pci_name(plan[i].dev),
+                (u64)pci_rebar_size_to_bytes(plan[i].size_exp) >> 20);
         }
     }
 
@@ -6063,7 +6785,7 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
          * grow the branch pref-side in place via subtree repack.
          */
         nv_printf(NV_DBG_ERRORS,
-            "NVRM: rebar: branch-grow: all plans deferred (no removable branch); growth proceeds via pref repack, no bridge removal.\n");
+            "NVRM: rebar: branch-grow: all plans deferred (nothing removable); growth proceeds via the config-only routes (in-place / pure growth), no bridge removal.\n");
         return true;
     }
 

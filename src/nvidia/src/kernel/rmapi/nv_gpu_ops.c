@@ -3866,6 +3866,26 @@ typedef struct gpuDynBar1P2PMapping
     NvBool              bEvictPending;
     // Slides taken since the last coverage-reuse (see DYNBAR1_SLIDE_BUDGET).
     NvU32               slidesSinceService;
+    // M12 grow-don't-slide (one-correction law): when a fault falls outside
+    // the live window, the record may spend ONE lifetime correction on GROW
+    // instead of a zero-sum slide: the same refuse/revoke/commit protocol,
+    // but the re-established window is strictly larger - coverage [anchor,
+    // anchor + headroom] where headroom is the budget check's true allowance
+    // for this accessor group (aperture free AND fair share) plus this
+    // record's own about-to-release window.  bGrowPending arms the commit
+    // retry with the grown range (growAnchor/growLen); bGrowUsed is the
+    // lifetime budget of exactly one correction - any later divergent sweep
+    // slides on the certified M4/M4.3 machinery unchanged.  A grow is a
+    // coverage INCREASE: it is exempt from the slidesSinceService budget and
+    // from the byte-conservation law (its delta is paid from headroom proven
+    // at refusal; the commit's BudgetReserve stays the fail-closed gate, and
+    // a refused grow degrades to the certified slide sizing, which claims at
+    // most what this very call just freed and is therefore placeable by
+    // construction).
+    NvBool              bGrowPending;
+    NvBool              bGrowUsed;
+    NvU64               growAnchor;
+    NvU64               growLen;
     // dynamic BAR1 P2P tier-2 M4.3 (cross-record LRU eviction).  lastServed
     // is the dynBar1Seq stamp of this record's last windowed service (demand
     // records only); the pool-steal victim scan picks the live-windowed
@@ -4925,6 +4945,65 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         // a mode flip: fail closed.
         if (!bEvictCommit)
         {
+            // M12 grow-don't-slide: before sliding (a zero-sum move that
+            // revokes coverage the accessor's replay still needs - the
+            // convoy law), spend the record's ONE correction on GROW: same
+            // protocol, strictly larger window.  The anchor keeps the live
+            // window's start whenever it is at or below the fault so the
+            // already-served range is mapped again by the SAME commit (no
+            // coverage gap for replaying warps); the grown length is the
+            // budget check's allowance for this accessor group plus our own
+            // about-to-release window, capped by the rest of the allocation.
+            // A grow is taken only when it covers the fault with a full page
+            // of slack AND strictly beats what a slide would map; anything
+            // else falls through to the slide protocol below, unchanged.
+            // Grow bypasses the slide budget on purpose: that budget starves
+            // coverage-free moves, and a grow never lacks coverage.
+            if (!pMap->bGrowUsed)
+            {
+                NvU64 gAnchor = (offset < pMap->winStart) ? offset
+                                                          : pMap->winStart;
+                NvU64 gIdeal  = allocSize - gAnchor;
+                NvU64 gAllow  = 0;
+
+                if (_nvGpuOpsDynBar1BudgetCheck(pRemoteGpu,
+                        pMap->mappingGpuInstance, gIdeal, NV_TRUE,
+                        &gAllow) == NV_OK)
+                {
+                    gAllow = gIdeal;
+                }
+                // Our live window releases before the grown one maps (the
+                // commit path's window-only release), so its bytes are part
+                // of the new window's allowance.
+                gAllow += pMap->winLen;
+                if (gAllow > gIdeal)
+                {
+                    gAllow = gIdeal;
+                }
+                gAllow &= ~(NvU64)(RM_PAGE_SIZE_2M - 1);
+                if ((gAllow > maxWinLen) &&
+                    ((offset + size - gAnchor) <= gAllow))
+                {
+                    pMap->bGrowUsed    = NV_TRUE;
+                    pMap->bGrowPending = NV_TRUE;
+                    pMap->growAnchor   = gAnchor;
+                    pMap->growLen      = gAllow;
+                    *pEvictBase = pMap->winStart;
+                    *pEvictLen  = pMap->winLen;
+                    pMap->bEvictPending = NV_TRUE;
+                    NV_PRINTF(LEVEL_ERROR,
+                              "DEMANDWIN: GPU%u->GPU%u hMem 0x%x grow: "
+                              "one-time correction window 0x%llx+0x%llx -> "
+                              "0x%llx+0x%llx (headroom 0x%llx, request "
+                              "0x%llx+0x%llx)\n",
+                              pMap->mappingGpuInstance,
+                              gpuGetInstance(pRemoteGpu), hDupMemory,
+                              pMap->winStart, pMap->winLen, gAnchor, gAllow,
+                              gAllow, offset, size);
+                    status = NV_ERR_MORE_PROCESSING_REQUIRED;
+                    goto out;
+                }
+            }
             if (pMap->slidesSinceService >= DYNBAR1_SLIDE_BUDGET)
             {
                 // Refuse WITHOUT evict info: UVM's M2 law latches any demand
@@ -4946,6 +5025,10 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
             *pEvictBase = pMap->winStart;
             *pEvictLen = pMap->winLen;
             pMap->bEvictPending = NV_TRUE;
+            // M12: a plain slide refusal invalidates any stale pending grow
+            // (an abandoned protocol move): only a grow refusal may carry a
+            // pending grow into the commit.
+            pMap->bGrowPending = NV_FALSE;
             if (nv_dynbar1_log_ratelimit())
             {
                 // LAW (boot-51): the ERROR tier IS the census tier - RM
@@ -5007,7 +5090,10 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         pMap->bEvictPending = NV_FALSE;
         pMap->winStart = 0;
         pMap->winLen = 0;
-        pMap->slidesSinceService++;
+        if (!pMap->bGrowPending)
+        {
+            pMap->slidesSinceService++;
+        }
         // fall through: the establish path below remaps at the new range
     }
 
@@ -5065,9 +5151,13 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         pVictim->bEvictPending = NV_FALSE;
         pVictim->winStart = 0;
         pVictim->winLen = 0;
+        pVictim->bGrowPending = NV_FALSE;
         pMap->evictVictim = 0;
         pMap->evictStart = 0;
         pMap->evictLen = 0;
+        // M12: this establish is steal-sized (stealFreed law), never
+        // grow-sized: a stale pending grow must not hijack it.
+        pMap->bGrowPending = NV_FALSE;
         // fall through: the establish path below claims the freed space
     }
 
@@ -5110,7 +5200,17 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
     winLen = size;
     if ((stealFreed != 0) && (maxWinLen > stealFreed))
         maxWinLen = stealFreed;
-    if (maxWinLen > winLen)
+    if (pMap->bGrowPending)
+    {
+        // M12: the grown range was chosen at refusal with the same budget
+        // arithmetic that governs this commit; the byte-conservation clamp
+        // above serves zero-sum moves and does not apply (the grow delta was
+        // proven inside the group's headroom at refusal, and MapWindow's own
+        // BudgetReserve below stays the fail-closed gate).
+        winStart = pMap->growAnchor;
+        winLen   = pMap->growLen;
+    }
+    else if (maxWinLen > winLen)
     {
         if (portSafeAddU64(offset, maxWinLen, &winEnd) && (winEnd <= allocSize))
             winLen = maxWinLen;
@@ -5118,11 +5218,44 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
             winLen = allocSize - offset;
     }
     winLen = (winLen + (RM_PAGE_SIZE_2M - 1)) & ~(NvU64)(RM_PAGE_SIZE_2M - 1);
-    if (winLen > (allocSize - offset))
-        winLen = allocSize - offset;
+    if (winLen > (allocSize - winStart))
+        winLen = allocSize - winStart;
 
     status = _nvGpuOpsDynBar1MapWindow(rmSubDevice, pMap, pMappingGpu,
                                        winStart, winLen, NV_TRUE);
+    if ((status != NV_OK) && pMap->bGrowPending)
+    {
+        // M12: grow commit refused (BAR1 VA fragmentation beyond what the
+        // budget arithmetic sees, or a racy claim of the headroom).  Degrade
+        // to the certified slide sizing: it claims at most stealFreed, which
+        // this very call just freed, so it is budget-legal and placeable by
+        // construction.  The one-time correction is spent either way
+        // (bGrowUsed was set at refusal), and the move counts as the slide
+        // it turned into.
+        NV_PRINTF(LEVEL_ERROR,
+                  "DEMANDWIN: GPU%u->GPU%u hMem 0x%x grow commit 0x%llx+"
+                  "0x%llx refused (%s); degrading to slide sizing\n",
+                  pMap->mappingGpuInstance, gpuGetInstance(pRemoteGpu),
+                  hDupMemory, winStart, winLen, nvstatusToString(status));
+        pMap->bGrowPending = NV_FALSE;
+        pMap->slidesSinceService++;
+        winStart = offset;
+        winLen = size;
+        if (maxWinLen > winLen)
+        {
+            if (portSafeAddU64(offset, maxWinLen, &winEnd) &&
+                (winEnd <= allocSize))
+                winLen = maxWinLen;
+            else
+                winLen = allocSize - offset;
+        }
+        winLen = (winLen + (RM_PAGE_SIZE_2M - 1)) &
+                 ~(NvU64)(RM_PAGE_SIZE_2M - 1);
+        if (winLen > (allocSize - winStart))
+            winLen = allocSize - winStart;
+        status = _nvGpuOpsDynBar1MapWindow(rmSubDevice, pMap, pMappingGpu,
+                                           winStart, winLen, NV_TRUE);
+    }
     if (status == NV_OK)
     {
         *pWindowDmaBase = pMap->windowDmaBase;
@@ -5142,6 +5275,9 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         pMap->evictVictim = 0;
         pMap->evictStart = 0;
         pMap->evictLen = 0;
+        pMap->bGrowPending = NV_FALSE;
+        pMap->growAnchor = 0;
+        pMap->growLen = 0;
         pMap->lastServed = ++rmSubDevice->dynBar1Seq;
 
         NV_PRINTF(LEVEL_INFO,
@@ -5261,6 +5397,11 @@ _nvGpuOpsDynBar1DemandGet(subDeviceDesc *rmSubDevice,
         pMap->evictStart = pVictim->winStart;
         pMap->evictLen = pVictim->winLen;
         pVictim->bEvictPending = NV_TRUE;
+        // M12: steal arms a steal-sized move - no pending grow survives it,
+        // on requester or victim (a hijacked steal commit would claim more
+        // than the victim freed and re-refuse at a full pool).
+        pMap->bGrowPending = NV_FALSE;
+        pVictim->bGrowPending = NV_FALSE;
 
         *pEvictBase = pVictim->winStart;
         *pEvictLen = pVictim->winLen;
@@ -6884,16 +7025,46 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         // touches) keep real windows.  0/unset = disabled = the strict
         // requirement-6 budget of boot-31.
         //
-        dynBar1PolicyCap = kbusGetPciBarSize(
-                     GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1);
-
-        (void) osReadRegistryDword(pAdjustedMemDesc->pGpu,
-                                   NV_REG_STR_RM_DYN_BAR1_WINDOW_MAX_MB,
-                                   &dynBar1WindowMaxMB);
-        if ((dynBar1WindowMaxMB != 0) &&
-            (((NvU64)dynBar1WindowMaxMB << 20) < dynBar1PolicyCap))
+        // M13 (UVM doctrine: sizes are DERIVED from the aperture and live
+        // pressure, never hardcoded per era - cf. uvm_perf_dynamic_threshold
+        // recomputing from free/total): the policy cap is now a function of
+        // the owner's live BAR1, and RMDynBar1WindowMaxMB is demoted from a
+        // cap to a working-set HINT clamped at HALF the aperture (two full
+        // cap-windows must always fit before the M8.7 fair-share engine,
+        // which every establish already sees, engages).  hint == 0 is no
+        // longer "the raw BAR1 cap" - it is AUTO: one third of the aperture,
+        // the safe equal share of three accessor groups (the demand tier's
+        // historic tenant count).  A BAR1 era change - an 8 G regression
+        // from a BIOS reset, a card swap, or a failed rebar boot included -
+        // re-tunes the whole demand tier with zero manifest edits: the eager
+        // boundary, the slide sizing (maxWinLen), and the M12 grow target
+        // are all functions of bar1Size now.  With M10.2 demotion and M12
+        // grow in place, auto is the safe default; the strict boot-31
+        // requirement-6 semantics of the old 0 value are obsolete.
+        //
         {
-            dynBar1PolicyCap = (NvU64)dynBar1WindowMaxMB << 20;
+            NvU64 bar1 = kbusGetPciBarSize(
+                         GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu), 1);
+
+            (void) osReadRegistryDword(pAdjustedMemDesc->pGpu,
+                                       NV_REG_STR_RM_DYN_BAR1_WINDOW_MAX_MB,
+                                       &dynBar1WindowMaxMB);
+            if (dynBar1WindowMaxMB == 0)
+            {
+                dynBar1PolicyCap = bar1 / 3;
+            }
+            else
+            {
+                dynBar1PolicyCap = (NvU64)dynBar1WindowMaxMB << 20;
+                if (dynBar1PolicyCap > (bar1 / 2))
+                {
+                    dynBar1PolicyCap = bar1 / 2;
+                }
+            }
+            if (dynBar1PolicyCap < RM_PAGE_SIZE_2M)
+            {
+                dynBar1PolicyCap = RM_PAGE_SIZE_2M;
+            }
         }
 
         // M5: a record created in demand mode (over-cap, or under-cap

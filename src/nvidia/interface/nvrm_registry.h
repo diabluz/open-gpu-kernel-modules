@@ -1202,6 +1202,17 @@
 // on hosts with BAR1<FB GeForce cards the mailbox path is a known-bad state.
 //
 #define NV_REG_STR_RM_DYN_BAR1_P2P_ENABLE                   "RMDynBar1P2PEnable"
+//
+// Type: DWORD
+// DynBar1 demand-tier working-set HINT, in MB.  M13: this is no longer a
+// raw window cap.  The cap is DERIVED from the owner's live BAR1 (UVM
+// doctrine: sizes are functions of the aperture, never hardcoded per era).
+// Nonzero: cap = min(value, BAR1/2), so two full cap-windows always fit
+// before fair-share arbitration engages.  0/unset: AUTO = BAR1/3, the safe
+// equal share of three accessor groups - the era-proof default.  A BAR1
+// size change (8 G regression, card swap, failed rebar) re-tunes the demand
+// tier with no manifest edit.
+//
 #define NV_REG_STR_RM_DYN_BAR1_WINDOW_MAX_MB                "RMDynBar1WindowMaxMB"
 #define NV_REG_STR_RM_DYN_BAR1_DEMAND_WINDOW                "RMDynBar1DemandWindow"
 
