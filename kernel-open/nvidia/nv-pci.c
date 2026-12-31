@@ -573,6 +573,8 @@ static void nv_rebar_manifest_arm_disable(const struct pci_dev *dev)
         pci_name(dev));
 }
 
+static u64 nv_rebar_derived_target(struct pci_dev *self);
+
 static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
 #if defined(NV_PCI_REBAR_GET_POSSIBLE_SIZES_PRESENT)
     u16 cmd;
@@ -638,12 +640,24 @@ static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
     if (target_status != NV_OK)
     {
         nv_printf(NV_DBG_ERRORS,
-            "NVRM: Invalid ResizableBarTargetMB per-device entry; leaving BAR1 unchanged.\n");
+            "NVRM: Invalid ResizableBarTargetMB entry; leaving BAR1 unchanged.\n");
         return 0;
     }
 
-    if (target_found)
+    if (target_found) {
         limit_bytes = (u64)target_mb * 1024 * 1024;
+    } else {
+        /* M15 #1: no typed target - derive one from the live aperture
+         * budget instead of falling through to "largest supported". */
+        u64 der = nv_rebar_derived_target(pci_dev);
+
+        if (der != 0) {
+            limit_bytes = der;
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: %s derived BAR1 target %lluM (live aperture budget)\n",
+                pci_name(pci_dev), der >> 20);
+        }
+    }
 
     if (NVreg_ResizableBarMaxMB != 0)
     {
@@ -2427,6 +2441,91 @@ static struct resource *nv_rebar_host_aperture(struct pci_dev *br, bool pref,
             wide = wr;
     }
     return (contain != NULL) ? contain : wide;
+}
+
+/*
+ * M15 #1: derive a GPU's BAR1 growth target from live platform truth so
+ * no manifest has to type sizes (and a box with no manifest at all still
+ * reaches a sane geometry).  Two physical budgets share the GPU's host
+ * prefetchable aperture: the 64-bit BARs of every present NVIDIA display
+ * GPU, and the peer windows plus growth headroom that the demand-P2P
+ * machinery maps into the same window.  Rule:
+ *
+ *   target = largest ReBAR-supported size <= min(ap_free, span / 2) / ngpu
+ *
+ * ap_free = aperture span minus the live 64-bit BAR bytes (BAR1 + BAR3)
+ * of every present NVIDIA display GPU in the domain (self included at
+ * its current size; live resource lengths only - config is not probed
+ * here because sibling functions may be mid-probe or in D3 amnesia, an
+ * undercount is capped by the span/2 term, and an overcount only ever
+ * shrinks a growth request, never one that shrinks a BAR).
+ * The span/2 term is the aperture-slack law this box has always lived
+ * by: BARs claim at most half the window, the demand tier needs the
+ * other half.  ngpu counts present GPUs, armed or not - the honest
+ * worst case for a shared budget.  At ngpu = 1 the rule degrades to
+ * "largest supported size", which is exactly NVIDIA's own unconfigured
+ * default.
+ *
+ * Growth-only stays the callers' discipline (each compares against the
+ * current ctrl exactly as it already did for manifest targets).  The
+ * per-device ResizableBarTargetMB key remains the human override, and
+ * NVreg_ResizableBarMaxMB caps whatever this returns.  Returns 0 when
+ * nothing is derivable: no live aperture, no ReBAR caps, or an
+ * overcommitted window - which means "nothing typed, nothing derived"
+ * and the BAR is left exactly as firmware left it.
+ */
+static u64 nv_rebar_derived_target(struct pci_dev *self)
+{
+    struct resource *ap;
+    struct pci_dev *g = NULL;
+    u64 span, used = 0, budget;
+    unsigned long sizes;
+    int n = 0, exp;
+
+    ap = nv_rebar_host_aperture(self, true, NULL);
+    if (ap == NULL)
+        return 0;
+    span = (u64)resource_size(ap);
+    if (span < SZ_4G)
+        return 0;
+
+    while ((g = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, g)) != NULL) {
+        if ((g->class >> 16) != PCI_BASE_CLASS_DISPLAY ||
+            pci_domain_nr(g->bus) != pci_domain_nr(self->bus))
+            continue;   /* pci_get_device drops the previous reference */
+        n++;
+        used += (u64)pci_resource_len(g, NV_GPU_BAR1) +
+                (u64)pci_resource_len(g, 3);
+    }
+    if (n == 0 || used >= span)
+        return 0;
+
+    budget = span - used;
+    if (span / 2 < budget)
+        budget = span / 2;
+    do_div(budget, n);
+
+    sizes = pci_rebar_get_possible_sizes(self, NV_GPU_BAR1);
+    if (sizes == 0)
+        return 0;
+    for (exp = fls64(sizes) - 1; exp >= 0; exp--) {
+        if (test_bit(exp, &sizes) &&
+            pci_rebar_size_to_bytes(exp) <= budget)
+            return pci_rebar_size_to_bytes(exp);
+    }
+    return 0;
+}
+
+/*
+ * M15 #1: BOOT-28 established that nv_rebar_pure_grow_mb is only the
+ * enable switch for the zero-link-event growth route (rows always grow
+ * to their own target).  With targets now derivable, the switch must
+ * open on derivation too: a box with no typed numbers still gets PURE
+ * GROWTH instead of the legacy removal route.
+ */
+static bool nv_rebar_pure_growth_open(struct pci_dev *dev)
+{
+    return nv_rebar_pure_grow_mb != 0 || nv_rebar_derived_target(dev) != 0;
 }
 
 /*
@@ -6804,15 +6903,15 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
              *       branch - verify_and_repair grows the branch with
              *       config-only window writes (no bridge leaves the
              *       tree);
-             *   (c) removal remains only when pure growth is
-             *       disabled outright (knob 0): boot-19 law stands,
-             *       a deferred row without a growth route must not
-             *       silently fail closed where demolition would
-             *       have serviced it.
+             *   (c) removal remains only when pure growth is open for
+             *       neither reason (knob 0 and nothing derivable):
+             *       boot-19 law stands, a deferred row without a
+             *       growth route must not silently fail closed where
+             *       demolition would have serviced it.
              */
             if (nv_rebar_inplace_single(plan, i))
                 continue;
-            if (nv_rebar_pure_grow_mb != 0) {
+            if (nv_rebar_pure_growth_open(plan[i].dev)) {
                 plan[i].deferred = true;
                 nv_printf(NV_DBG_ERRORS,
                     "NVRM: rebar: branch-grow: %s single endpoint: deferred to PURE GROWTH first (branch %s stays intact - removal retired for this row).\n",
@@ -6837,24 +6936,24 @@ static bool nv_rebar_branch_grow(struct nv_rebar_plan *plan, int nplan)
      * knob size must be a size the endpoints' ReBAR caps support -
      * place_ep readback-gates it and unwinds fail-closed otherwise).
      */
-    if (nv_rebar_pure_grow_mb != 0) {
-        for (i = 0; i < nplan; i++) {
-            if (!plan[i].deferred || plan[i].pg_done)
-                continue;
-            plan[i].pure_grow = true;
-            /* BOOT-28 (M11-b): grow to the ROW TARGET, not the knob
-             * size.  The old clobber to order_base_2(knob) existed
-             * because pre-M10 geometry made the manifest target
-             * unreachable for a full cascade; gate12 compares ctrl to
-             * the MANIFEST exponent, so anything but the row target
-             * fails the binding gate.  size_exp already carries the
-             * MB-based ctrl exponent (8192M = 13).  The knob remains
-             * as the enable switch for the whole route. */
-            nv_printf(NV_DBG_ERRORS,
-                "NVRM: rebar: branch-grow: %s selected for PURE GROWTH to %lluM (row target, zero link events).\n",
-                pci_name(plan[i].dev),
-                (u64)pci_rebar_size_to_bytes(plan[i].size_exp) >> 20);
-        }
+    for (i = 0; i < nplan; i++) {
+        if (!plan[i].deferred || plan[i].pg_done)
+            continue;
+        if (!nv_rebar_pure_growth_open(plan[i].dev))
+            continue;
+        plan[i].pure_grow = true;
+        /* BOOT-28 (M11-b): grow to the ROW TARGET, not the knob
+         * size.  The old clobber to order_base_2(knob) existed
+         * because pre-M10 geometry made the manifest target
+         * unreachable for a full cascade; gate12 compares ctrl to
+         * the MANIFEST exponent, so anything but the row target
+         * fails the binding gate.  size_exp already carries the
+         * MB-based ctrl exponent (8192M = 13).  The knob remains
+         * as the enable switch for the whole route. */
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: branch-grow: %s selected for PURE GROWTH to %lluM (row target, zero link events).\n",
+            pci_name(plan[i].dev),
+            (u64)pci_rebar_size_to_bytes(plan[i].size_exp) >> 20);
     }
 
     if (ndsp == 0) {
@@ -7556,12 +7655,22 @@ static void nv_resize_bars_before_bind(void)
         if (nv_get_resizable_bar_target_mb(dev, &target_mb, &found) !=
             NV_OK) {
             nv_printf(NV_DBG_ERRORS,
-                "NVRM: %s: invalid ResizableBarTargetMB scope; leaving "
+                "NVRM: %s: invalid ResizableBarTargetMB entry; leaving "
                 "BAR1 unchanged.\n", pci_name(dev));
             continue;
         }
-        if (!found)
-            continue;
+        if (!found) {
+            /* M15 #1: no typed target for this row - plan it toward the
+             * derived aperture-budget target if one exists. */
+            u64 der = nv_rebar_derived_target(dev);
+
+            if (der == 0)
+                continue;
+            target_mb = (u32)(der >> 20);
+            nv_printf(NV_DBG_ERRORS,
+                "NVRM: rebar: %s row target derived %uM (live aperture budget)\n",
+                pci_name(dev), target_mb);
+        }
 
         sizes = pci_rebar_get_possible_sizes(dev, NV_GPU_BAR1);
         if (sizes == 0)
@@ -8409,8 +8518,17 @@ static void nv_resize_bars_before_bind(void)
         int c_exp;
 
         if (nv_get_resizable_bar_target_mb(plan[i].dev, &t_mb,
-                                           &t_found) != NV_OK || !t_found)
+                                           &t_found) != NV_OK)
             continue;
+        if (!t_found) {
+            /* M15 #1: derived row targets are held to the same
+             * no-bind-time-re-inflation discipline as typed ones. */
+            u64 der = nv_rebar_derived_target(plan[i].dev);
+
+            if (der == 0)
+                continue;
+            t_mb = (NvU32)(der >> 20);
+        }
         c_exp = nv_rebar_current_ctrl_exp(plan[i].dev);
         if (c_exp < 0 ||
             (u64)pci_rebar_size_to_bytes(c_exp) != (u64)t_mb * 1024 * 1024)

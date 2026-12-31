@@ -33,6 +33,10 @@
 #define NV_REG_STR_RESIZABLE_BAR_TARGET_MB "ResizableBarTargetMB"
 #define NV_REG_STR_DYN_BAR1_P2P_ENABLE     "RMDynBar1P2PEnable"
 #define NV_REG_STR_RM_FORCE_STATIC_BAR1    "RMForceStaticBar1"
+#define NV_REG_STR_RM_DYN_BAR1_DEMAND_WINDOW "RMDynBar1DemandWindow"
+
+/* The global registry string (module parameter, defined in nv.c). */
+extern char *NVreg_RegistryDwords;
 
 static NV_STATUS
 nv_parse_binary_registry_token(const char *param_name, char *token,
@@ -291,7 +295,79 @@ done:
  * Return NV_ERR_INVALID_ARGUMENT for a malformed, duplicate, unmatched, or
  * incomplete target scope so the caller leaves BAR1 unchanged instead of
  * falling back to an unconstrained largest-supported-size resize.
+ *
+ * M15 #4: when no per-device block carries a target for this GPU, the
+ * GLOBAL carrier is consulted: ResizableBarTargetMB inside
+ * NVreg_RegistryDwords states the human's number once for every NVIDIA
+ * display-class GPU, so the manifest never has to type PCI addresses
+ * (which go stale silently on a card move).  A scope typed off
+ * (RMDynBar1P2PEnable=0) or typed static (RMForceStaticBar1!=0) vetoes
+ * the global number for that GPU: explicit intent outranks a
+ * platform-wide statement.
  */
+/*
+ * M15 #4: the global target carrier itself.  Same fail-closed doctrine
+ * as the per-device path: a malformed or duplicated global key returns
+ * NV_ERR_INVALID_ARGUMENT so the caller leaves BAR1 exactly as firmware
+ * left it; absence returns success with *found unset.  Eligibility is
+ * the M15 #2 discovery surface: NVIDIA-owned, display base class.
+ */
+static NV_STATUS nv_get_global_resizable_bar_target_mb(struct pci_dev *pci_dev,
+                                                       NvU32 *target_mb,
+                                                       NvBool *found)
+{
+    NV_STATUS status = NV_OK;
+    char *option_string, *ptr, *entry, *name, *value;
+    NvU32 value32;
+
+    if ((pci_dev->vendor != PCI_VENDOR_ID_NVIDIA) ||
+        ((pci_dev->class >> 16) != PCI_BASE_CLASS_DISPLAY))
+        return NV_OK;
+
+    if (NVreg_RegistryDwords == NULL)
+        return NV_OK;
+
+    option_string = rm_remove_spaces(NVreg_RegistryDwords);
+    if (option_string == NULL)
+        return NV_ERR_NO_MEMORY;
+
+    ptr = option_string;
+    while ((entry = strsep(&ptr, ";")) != NULL)
+    {
+        if (!strlen(entry))
+            continue;
+
+        name = strsep(&entry, "=");
+        value = strsep(&entry, "=");
+        if ((name == NULL) || !strlen(name) || (value == NULL) ||
+            !strlen(value) || (strsep(&entry, "=") != NULL))
+            continue;   /* other keys are RM's territory, not ours to police */
+
+        if (strcmp(name, NV_REG_STR_RESIZABLE_BAR_TARGET_MB) != 0)
+            continue;
+
+        if (*found || (kstrtou32(value, 0, &value32) != 0) ||
+            (value32 == 0))
+        {
+            status = NV_ERR_INVALID_ARGUMENT;
+            break;
+        }
+
+        *target_mb = value32;
+        *found = NV_TRUE;
+    }
+
+    if ((status == NV_OK) && *found)
+    {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: rebar: %s using global ResizableBarTargetMB %u MiB (no per-device target)\n",
+            pci_name(pci_dev), *target_mb);
+    }
+
+    os_free_mem(option_string);
+    return status;
+}
+
 NV_STATUS nv_get_resizable_bar_target_mb(struct pci_dev *pci_dev,
                                           NvU32 *target_mb,
                                           NvBool *found)
@@ -306,6 +382,8 @@ NV_STATUS nv_get_resizable_bar_target_mb(struct pci_dev *pci_dev,
     NvBool scope_dyn_enabled = NV_FALSE;
     NvBool scope_static_present = NV_FALSE;
     NvBool scope_static_dynamic = NV_FALSE;
+    NvBool typed_off = NV_FALSE;
+    NvBool typed_static_forced = NV_FALSE;
     NvBool any_policy = NV_FALSE;
     NvU32 scope_target_mb = 0;
     NvU32 selected_target_mb = 0;
@@ -322,7 +400,8 @@ NV_STATUS nv_get_resizable_bar_target_mb(struct pci_dev *pci_dev,
     *target_mb = 0;
 
     if (NVreg_RegistryDwordsPerDevice == NULL)
-        return NV_OK;
+        return nv_get_global_resizable_bar_target_mb(pci_dev, target_mb,
+                                                     found);
 
     option_string = rm_remove_spaces(NVreg_RegistryDwordsPerDevice);
     if (option_string == NULL)
@@ -350,6 +429,10 @@ NV_STATUS nv_get_resizable_bar_target_mb(struct pci_dev *pci_dev,
             if (in_scope && scope_match)
             {
                 matching_scope_count++;
+                if (scope_dyn_present && !scope_dyn_enabled)
+                    typed_off = NV_TRUE;
+                if (scope_static_present && !scope_static_dynamic)
+                    typed_static_forced = NV_TRUE;
                 if (scope_target)
                 {
                     matching_target_count++;
@@ -442,6 +525,10 @@ NV_STATUS nv_get_resizable_bar_target_mb(struct pci_dev *pci_dev,
     if (in_scope && scope_match)
     {
         matching_scope_count++;
+        if (scope_dyn_present && !scope_dyn_enabled)
+            typed_off = NV_TRUE;
+        if (scope_static_present && !scope_static_dynamic)
+            typed_static_forced = NV_TRUE;
         if (scope_target)
         {
             matching_target_count++;
@@ -476,12 +563,34 @@ NV_STATUS nv_get_resizable_bar_target_mb(struct pci_dev *pci_dev,
         *target_mb = selected_target_mb;
         *found = NV_TRUE;
     }
-    else if (any_policy)
+    else if (typed_off || typed_static_forced)
     {
-        // This includes a target for another BDF and dynamic policy without a
-        // target.  Returning success here would permit an unsafe resize.
-        status = NV_ERR_INVALID_ARGUMENT;
-        goto done;
+        // This GPU was explicitly typed off or typed static: the global
+        // number must not resize it.  The legacy doctrine stands: policy
+        // stated anywhere without a complete matching scope is ambiguous
+        // and fails closed.
+        if (any_policy)
+        {
+            status = NV_ERR_INVALID_ARGUMENT;
+            goto done;
+        }
+    }
+    else
+    {
+        // M15 #4: no per-device target for this GPU - consult the global
+        // carrier.  A malformed global key returns non-OK (BAR1 left
+        // unchanged); an absent global key restores the legacy
+        // any_policy doctrine verbatim.
+        status = nv_get_global_resizable_bar_target_mb(pci_dev, target_mb,
+                                                       found);
+        if ((status == NV_OK) && !*found && any_policy)
+        {
+            // This includes a target for another BDF and dynamic policy
+            // without a target.  Returning success here would permit an
+            // unsafe resize.
+            status = NV_ERR_INVALID_ARGUMENT;
+            goto done;
+        }
     }
 
 done:
@@ -609,6 +718,34 @@ NV_STATUS nv_parse_per_device_binary_option_string(nvidia_stack_t *sp,
     return status;
 }
 
+/*
+ * M15 #2: discovery over typing.  A GPU is an auto-arm candidate for the
+ * dynamic BAR1 P2P route when the platform itself says so: NVIDIA-owned
+ * function in the display base class.  The 3D-vs-VGA subclass split is
+ * NOT usable here - professional NVIDIA cards (RTX 4000 Ada, RTX PRO
+ * Blackwell) enumerate as 0x0300 VGA-compatible - so the predicate is
+ * the base class and the fail-closed weight is carried by what follows:
+ * RM's own qualification gates (route support, BAR1 qualification,
+ * ReBAR) still decide the route, per-device typed keys still override
+ * (an explicit RMDynBar1P2PEnable=0 is a typed veto and always wins),
+ * and a device we cannot enumerate live is never armed.
+ */
+static bool nv_dynbar1_auto_arm_eligible(const nv_state_t *nv)
+{
+    struct pci_dev *pdev;
+    bool ok;
+
+    pdev = pci_get_domain_bus_and_slot(nv->pci_info.domain, nv->pci_info.bus,
+                                       PCI_DEVFN(nv->pci_info.slot,
+                                                 nv->pci_info.function));
+    if (pdev == NULL)
+        return false;   /* no live truth about this device: don't arm */
+    ok = (pdev->vendor == PCI_VENDOR_ID_NVIDIA) &&
+         ((pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY);
+    pci_dev_put(pdev);
+    return ok;
+}
+
 /*!
  * @brief This function parses the registry keys per GPU device. It accepts a
  * semicolon separated list of key=value pairs. The first key value pair MUST be
@@ -637,6 +774,8 @@ NV_STATUS nv_parse_per_device_option_string(nvidia_stack_t *sp,
     char *ptr, *token;
     char *name, *value;
     NvU32 data, domain, bus, slot, func;
+    NvBool typed_p2p_enable = NV_FALSE;
+    NvBool typed_static_forced = NV_FALSE;
     nv_state_t *nv = NULL;
 
     if (current_nv == NULL)
@@ -715,6 +854,18 @@ NV_STATUS nv_parse_per_device_option_string(nvidia_stack_t *sp,
             if (strcmp(name, NV_REG_STR_RESIZABLE_BAR_TARGET_MB) == 0)
                 continue;
 
+            // M15 #2: remember that THIS GPU was spoken to about dynamic
+            // BAR1 P2P, whatever value was typed.  A typed value (even 0)
+            // is a human decision and disables auto-arming for it.
+            if (strcmp(name, NV_REG_STR_DYN_BAR1_P2P_ENABLE) == 0)
+                typed_p2p_enable = NV_TRUE;
+
+            // M15 #2b: a typed RMForceStaticBar1!=0 is explicit static-
+            // route intent for this GPU; synthesis must not clobber it.
+            if ((strcmp(name, NV_REG_STR_RM_FORCE_STATIC_BAR1) == 0) &&
+                ((NvU32)simple_strtoul(value, NULL, 0) != 0))
+                typed_static_forced = NV_TRUE;
+
             data = (NvU32)simple_strtoul(value, NULL, 0);
 
             rm_write_registry_dword(sp, nv, name, data);
@@ -722,6 +873,36 @@ NV_STATUS nv_parse_per_device_option_string(nvidia_stack_t *sp,
 
         os_free_mem(option_string);
     }
+
+    /*
+     * M15 #2: no typed RMDynBar1P2PEnable for this GPU means the operator
+     * never spoke about it, not that they vetoed it: arm by discovery
+     * what the platform itself states - NVIDIA-owned display-class
+     * function - with the same three keys this box's manifest has always
+     * typed.  RMDynBar1WindowMaxMB is deliberately NOT synthesized: its
+     * M13 semantics (absent = derived AUTO) are the discovery-correct
+     * choice.  Partial typed blocks do not suppress auto-arming; only an
+     * explicitly typed RMDynBar1P2PEnable (any value) does.  RM's own
+     * qualification gates still hold the route: auto-arming merely
+     * replaces typing with predicates.  A parse error in the typed
+     * string suppresses synthesis: a manifest we could not read
+     * confidently is exactly when we must not guess.
+     */
+    if (!typed_p2p_enable && !typed_static_forced && (status == NV_OK) &&
+        nv_dynbar1_auto_arm_eligible(current_nv))
+    {
+        nv_printf(NV_DBG_ERRORS,
+            "NVRM: %04x:%02x:%02x.%x: dynbar1 P2P AUTO-ARMED by discovery (NVIDIA display class; RM qualification still applies)\n",
+            current_nv->pci_info.domain, current_nv->pci_info.bus,
+            current_nv->pci_info.slot, current_nv->pci_info.function);
+        rm_write_registry_dword(sp, current_nv,
+                                NV_REG_STR_DYN_BAR1_P2P_ENABLE, 1);
+        rm_write_registry_dword(sp, current_nv,
+                                NV_REG_STR_RM_FORCE_STATIC_BAR1, 0);
+        rm_write_registry_dword(sp, current_nv,
+                                NV_REG_STR_RM_DYN_BAR1_DEMAND_WINDOW, 1);
+    }
+
     return status;
 }
 
